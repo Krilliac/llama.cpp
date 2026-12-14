@@ -1,5 +1,35 @@
 #include "ggml-vulkan-common.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+uint64_t vk_fa_trace_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool vk_fa_trace_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_VK_FA_TRACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+bool vk_fa_trace_sample(uint64_t id) {
+    return id != 0 && (id <= 48 || (id <= 32768 && id % 32 == 0));
+}
+
+std::atomic<uint64_t> vk_fa_trace_attention{0};
+std::atomic<uint64_t> vk_fa_trace_submits{0};
+std::atomic<uint64_t> vk_fa_trace_fences{0};
+
+} // namespace
+
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
@@ -349,6 +379,14 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
 }
 
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
+    const uint64_t trace_id = vk_fa_trace_enabled() ? ++vk_fa_trace_fences : 0;
+    const uint64_t trace_start = trace_id ? vk_fa_trace_us() : 0;
+    const bool trace_sample = vk_fa_trace_sample(trace_id);
+    bool trace_slow = false;
+    if (trace_sample) {
+        GGML_LOG_WARN("vk_fa_trace event=fence_wait_begin id=%llu mono_us=%llu almost_ready=%d\n",
+            (unsigned long long) trace_id, (unsigned long long) trace_start, ctx->almost_ready_fence_pending);
+    }
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
     if (ctx->almost_ready_fence_pending) {
@@ -363,6 +401,10 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
+            if (trace_id) {
+                GGML_LOG_ERROR("vk_fa_trace event=fence_device_lost id=%llu mono_us=%llu\n",
+                    (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us());
+            }
             ggml_vk_print_device_lost_info(ctx->device);
             GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
             throw;
@@ -373,6 +415,11 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         if (result != vk::Result::eNotReady) {
             GGML_LOG_ERROR("ggml_vulkan: error %s at %s:%d\n", to_string(result).c_str(), __FILE__, __LINE__);
             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
+        }
+        if (trace_id && !trace_slow && vk_fa_trace_us() - trace_start >= 250000) {
+            trace_slow = true;
+            GGML_LOG_WARN("vk_fa_trace event=fence_still_waiting id=%llu mono_us=%llu\n",
+                (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us());
         }
         for (uint32_t i = 0; i < 100; ++i) {
             YIELD();
@@ -386,6 +433,10 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
             YIELD();
             YIELD();
         }
+    }
+    if (trace_sample || trace_slow) {
+        GGML_LOG_WARN("vk_fa_trace event=fence_wait_done id=%llu elapsed_us=%llu\n",
+            (unsigned long long) trace_id, (unsigned long long) (vk_fa_trace_us() - trace_start));
     }
     ctx->device->device.resetFences({ ctx->fence });
 }
@@ -1036,7 +1087,27 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
         }
     }
 
-    ctx->p->q->handle->submit(submit_infos, fence);
+    const uint64_t trace_id = vk_fa_trace_enabled() ? ++vk_fa_trace_submits : 0;
+    const bool trace_sample = vk_fa_trace_sample(trace_id);
+    if (trace_sample) {
+        GGML_LOG_WARN("vk_fa_trace event=queue_submit_begin id=%llu mono_us=%llu family=%u transfer_only=%d submits=%zu fence=%d\n",
+            (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us(),
+            ctx->p->q->queue_family_index, ctx->p->q->transfer_only, submit_infos.size(), !!fence);
+    }
+    try {
+        ctx->p->q->handle->submit(submit_infos, fence);
+    } catch (const vk::SystemError & err) {
+        if (trace_id) {
+            GGML_LOG_ERROR("vk_fa_trace event=queue_submit_error id=%llu mono_us=%llu family=%u code=%d\n",
+                (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us(),
+                ctx->p->q->queue_family_index, err.code().value());
+        }
+        throw;
+    }
+    if (trace_sample) {
+        GGML_LOG_WARN("vk_fa_trace event=queue_submit_return id=%llu mono_us=%llu\n",
+            (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us());
+    }
 
     ctx->seqs.clear();
 }
@@ -1118,6 +1189,11 @@ std::unique_ptr<vk_queue> ggml_vk_create_queue(vk_device& device, uint32_t queue
     q->cmd_pool.init(device, q.get());
 
     q->stage_flags = stage_flags;
+    if (vk_fa_trace_enabled()) {
+        GGML_LOG_WARN("vk_fa_trace event=queue_create mono_us=%llu vendor=0x%04x device=0x%04x family=%u index=%u transfer_only=%d\n",
+            (unsigned long long) vk_fa_trace_us(), device->properties.vendorID, device->properties.deviceID,
+            queue_family_index, queue_index, transfer_only);
+    }
     return q;
 }
 
@@ -10052,6 +10128,36 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                               mask_n_head_log2, m0, m1,
                                               gqa_ratio, split_kv, split_k };
 
+    const uint64_t trace_id = vk_fa_trace_enabled() ? ++vk_fa_trace_attention : 0;
+    const bool trace_sample = vk_fa_trace_sample(trace_id);
+    if (trace_sample) {
+        GGML_LOG_WARN("vk_fa_trace event=attention_plan id=%llu mono_us=%llu family=%u path=%d q_rows=%u kv_rows=%u hsk=%u hsv=%u q_heads=%u kv_heads=%u k_type=%d v_type=%d block_rows=%u block_cols=%u aligned=%d mask_opt=%d sparse=%d split_k=%u xe=%d\n",
+            (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us(), subctx->p->q->queue_family_index,
+            (int) tuning_params.path, N, KV, HSK, HSV, (unsigned) neq2, (unsigned) nek2,
+            (int) k_type_eff, (int) v_type_eff, (unsigned) tuning_params.block_rows, (unsigned) tuning_params.block_cols,
+            aligned, use_mask_opt, use_sparse, split_k, xe_fa_opt);
+    }
+    auto trace_dispatch = [&](const vk_pipeline & selected, std::array<uint32_t, 3> elements) {
+        if (!trace_id) {
+            return;
+        }
+        const auto & limits = ctx->device->properties.limits;
+        std::array<uint64_t, 3> groups{};
+        bool valid = selected != nullptr;
+        if (valid) {
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const uint64_t denom = selected->wg_denoms[i];
+                groups[i] = denom ? (uint64_t(elements[i]) + denom - 1) / denom : 0;
+                valid = valid && denom && groups[i] <= limits.maxComputeWorkGroupCount[i];
+            }
+        }
+        if (trace_sample || !valid) {
+            GGML_LOG_WARN("vk_fa_trace event=attention_dispatch id=%llu mono_us=%llu pipeline=%s groups=%llu,%llu,%llu device_limits_ok=%d\n",
+                (unsigned long long) trace_id, (unsigned long long) vk_fa_trace_us(),
+                selected ? selected->name.c_str() : "absent",
+                (unsigned long long) groups[0], (unsigned long long) groups[1], (unsigned long long) groups[2], valid);
+        }
+    };
     if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
         uint32_t head_stride_k = uint32_t((compact_kv ? nbk2_eff : nbk2) / ggml_type_size(k->type));
@@ -10135,12 +10241,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
 
         vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+        trace_dispatch(pipeline, { dispatch_x, workgroups_y, workgroups_z });
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
                                     pc, { dispatch_x, workgroups_y, workgroups_z });
 
         ggml_vk_sync_buffers(ctx, subctx);
         const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
+        trace_dispatch(ctx->device->pipeline_flash_attn_split_k_reduce, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
                                     {split_k_buf, sinks_buf, dst_buf},
                                     pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
@@ -10150,6 +10258,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             // When using gqa, we want one actual workgroup per batch, so cancel out wg_denoms
             workgroups_x *= pipeline->wg_denoms[0];
         }
+        trace_dispatch(pipeline, { workgroups_x, workgroups_y, workgroups_z });
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, mask_opt_buf, indices_buf, bias_buf, bias_idxs_buf},
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
