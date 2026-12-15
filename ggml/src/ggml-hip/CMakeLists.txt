@@ -51,6 +51,30 @@ if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
 endif()
 
+set(GGML_HIP_HAS_HIPBLASLT FALSE)
+if (GGML_HIP_HIPBLASLT)
+    find_package(hipblaslt QUIET)
+    if (TARGET roc::hipblaslt)
+        set(GGML_HIP_HAS_HIPBLASLT TRUE)
+        message(STATUS "hipBLASLt found via CMake target roc::hipblaslt")
+    else()
+        find_path(HIPBLASLT_INCLUDE_DIR
+            NAMES hipblaslt/hipblaslt.h
+            HINTS ${ROCM_PATH}/include ${CMAKE_PREFIX_PATH}
+            PATH_SUFFIXES include usr/include)
+        find_library(HIPBLASLT_LIBRARY
+            NAMES hipblaslt libhipblaslt.so.1
+            HINTS ${ROCM_PATH}/lib ${ROCM_PATH}/lib64 ${CMAKE_PREFIX_PATH}
+            PATH_SUFFIXES lib lib64)
+        if (HIPBLASLT_INCLUDE_DIR AND HIPBLASLT_LIBRARY)
+            set(GGML_HIP_HAS_HIPBLASLT TRUE)
+            message(STATUS "hipBLASLt found: ${HIPBLASLT_LIBRARY} (include: ${HIPBLASLT_INCLUDE_DIR})")
+        else()
+            message(STATUS "hipBLASLt not found; native ROCm FP8 GEMMs disabled")
+        endif()
+    endif()
+endif()
+
 if (${hip_VERSION} VERSION_LESS 6.3)
     message(FATAL_ERROR "At least ROCM/HIP V6.3 is required")
 endif()
@@ -135,6 +159,16 @@ endif()
 
 if (GGML_HIP_RCCL)
     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
+endif()
+
+if (GGML_HIP_HAS_HIPBLASLT)
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_HIPBLASLT)
+    if (TARGET roc::hipblaslt)
+        target_link_libraries(ggml-hip PRIVATE roc::hipblaslt)
+    else()
+        target_include_directories(ggml-hip PRIVATE ${HIPBLASLT_INCLUDE_DIR})
+        target_link_libraries(ggml-hip PRIVATE ${HIPBLASLT_LIBRARY})
+    endif()
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)

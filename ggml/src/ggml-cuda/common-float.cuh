@@ -32,6 +32,11 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif defined(GGML_USE_HIP) && defined(FP8_AVAILABLE) && (defined(RDNA4) || defined(CDNA4))
+    const uint8_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
+    __hip_fp8_e4m3 xf;
+    xf.__x = bits;
+    return static_cast<float>(xf) / 2;
 #else
     if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
         return 0.0f;
@@ -52,6 +57,10 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;
+    xf.__x = x;
+    return static_cast<float>(xf);
+#elif defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(FP8_AVAILABLE) && (defined(RDNA4) || defined(CDNA4))
+    __hip_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);
 #else
@@ -75,6 +84,8 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
 static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float x) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+#elif defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(FP8_AVAILABLE) && (defined(RDNA4) || defined(CDNA4))
+    return __hip_cvt_float_to_fp8(x, __HIP_SATFINITE, __HIP_E4M3);
 #elif !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
     // ggml_cuda_cast also runs on the host, where __float2int_rn is not available.
     return ggml_fp32_to_f8_e4m3(x);

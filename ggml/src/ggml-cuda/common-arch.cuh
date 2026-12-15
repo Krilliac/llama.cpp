@@ -115,5 +115,10 @@ static constexpr bool blackwell_mma_available(const int cc) {
 }
 
 static bool fp8_mma_hardware_available(const int cc) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
+    if (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA4(cc)) {
+        return true;
+    }
+#endif
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE && cc < GGML_CUDA_CC_RUBIN;
 }
