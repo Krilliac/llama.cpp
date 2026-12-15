@@ -3,6 +3,25 @@
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+    if (arch == LLM_ARCH_QWEN3) {
+        ml.get_key(LLM_KV_ATTENTION_VALUE_RESIDUAL, hparams.attn_value_residual, false);
+        if (hparams.attn_value_residual) {
+            if (hparams.n_layer_nextn > 0) {
+                throw std::runtime_error("qwen3.attention.value_residual is unsupported with qwen3.nextn_predict_layers > 0");
+            }
+            if (hparams.n_layer() < 2) {
+                throw std::runtime_error("qwen3.attention.value_residual requires at least 2 layers");
+            }
+        }
+    } else {
+        // qwen3 subclasses do not implement the value residual: refuse instead of loading without the mix
+        bool value_residual = false;
+        ml.get_key(LLM_KV_ATTENTION_VALUE_RESIDUAL, value_residual, false);
+        if (value_residual) {
+            throw std::runtime_error(format("%s.attention.value_residual is only supported by qwen3", llm_arch_name(arch)));
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 28: type = hparams.n_embd == 1024 ? LLM_TYPE_0_6B : LLM_TYPE_1_7B; break;
         case 36: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_8B; break;
@@ -12,7 +31,7 @@ void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+void llama_model_qwen3::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -37,11 +56,39 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
 
+        if (arch != LLM_ARCH_QWEN3) {
+            const std::string name = tn(LLM_TENSOR_ATTN_V_RESIDUAL, "weight", i).str();
+            if (ml.get_tensor_n_dims(name.c_str()) >= 0) {
+                throw std::runtime_error(format("tensor '%s' is only supported by qwen3", name.c_str()));
+            }
+        }
+
+        if (hparams.attn_value_residual) {
+            for (const auto tensor : { LLM_TENSOR_ATTN_V, LLM_TENSOR_ATTN_QKV }) {
+                const std::string name = tn(tensor, "bias", i).str();
+                if (ml.get_tensor_n_dims(name.c_str()) >= 0) {
+                    throw std::runtime_error(format("tensor '%s' is unsupported with value residual attention", name.c_str()));
+                }
+            }
+        }
+
         create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_gqa, n_embd_gqa, 0);
         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
 
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+
+        if (hparams.attn_value_residual && i > 0) {
+            layer.attn_v_residual = create_tensor(tn(LLM_TENSOR_ATTN_V_RESIDUAL, "weight", i), {1}, 0);
+            if (layer.attn_v_residual->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("tensor '%s' must be F32", ggml_get_name(layer.attn_v_residual)));
+            }
+            const char * name = ggml_get_name(layer.attn_v_residual);
+            const int n_dims = ml.get_tensor_n_dims(name);
+            if (n_dims >= 0 && n_dims != 1) {
+                throw std::runtime_error(format("tensor '%s' must have rank 1", name));
+            }
+        }
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
@@ -82,6 +129,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    ggml_tensor * v_first = nullptr;
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
@@ -111,6 +159,15 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
+            if (hparams.attn_value_residual) {
+                if (il == 0) {
+                    v_first = Vcur;
+                } else {
+                    ggml_tensor * lambda = model.layers[il].attn_v_residual;
+                    ggml_tensor * complement = ggml_scale_bias(ctx0, lambda, -1.0f, 1.0f);
+                    Vcur = ggml_add(ctx0, ggml_mul(ctx0, Vcur, lambda), ggml_mul(ctx0, v_first, complement));
+                }
+            }
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,

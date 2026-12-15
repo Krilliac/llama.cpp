@@ -951,6 +951,15 @@ const llama_model_loader::llama_tensor_weight & llama_model_loader::require_weig
     return *weight;
 }
 
+int llama_model_loader::get_tensor_n_dims(const char * name) const {
+    if (files.empty()) {
+        const int64_t id = gguf_find_tensor(metadata, name);
+        return id < 0 ? -1 : (int) gguf_get_tensor_n_dims(metadata, id);
+    }
+    const auto * weight = get_weight(name);
+    return weight ? (int) weight->n_dims : -1;
+}
+
 struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) const {
     const auto * weight = get_weight(name);
     if (!weight) {

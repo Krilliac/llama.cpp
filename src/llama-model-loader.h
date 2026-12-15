@@ -31,6 +31,7 @@ struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
         uint16_t  idx; // source file index
+        uint32_t n_dims; // original GGUF rank, including trailing unit dimensions
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
@@ -41,6 +42,7 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' not found in the model", ggml_get_name(tensor)));
             }
 
+            n_dims = gguf_get_tensor_n_dims(gguf_ctx, tensor_idx);
             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
             if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
@@ -225,6 +227,8 @@ struct llama_model_loader {
     const llama_tensor_weight * get_weight(const char * name) const;
 
     const llama_tensor_weight & require_weight(const char * name) const;
+
+    int get_tensor_n_dims(const char * name) const; // -1 when the tensor has no GGUF entry
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 

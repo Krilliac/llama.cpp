@@ -213,6 +213,7 @@ struct gguf_kv {
 
 struct gguf_tensor_info {
     struct ggml_tensor t; // for holding the equivalent info
+    uint32_t n_dims;      // number of dimensions stored in the file
     uint64_t offset;      // offset from start of `data`, must be a multiple of `ALIGNMENT`
 };
 
@@ -667,6 +668,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         {
             uint32_t n_dims = 0;
             ok = ok && gr.read(n_dims);
+            info.n_dims = n_dims;
             if (n_dims > GGML_MAX_DIMS) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid number of dimensions: %" PRIu32 " > %" PRIu32 "\n",
                     __func__, info.t.name, n_dims, GGML_MAX_DIMS);
@@ -1216,6 +1218,11 @@ const char * gguf_get_tensor_name(const struct gguf_context * ctx, int64_t tenso
     return ctx->info[tensor_id].t.name;
 }
 
+uint32_t gguf_get_tensor_n_dims(const struct gguf_context * ctx, int64_t tensor_id) {
+    GGML_ASSERT(tensor_id >= 0 && tensor_id < gguf_get_n_tensors(ctx));
+    return ctx->info[tensor_id].n_dims;
+}
+
 const int64_t * gguf_get_tensor_ne(const struct gguf_context * ctx, int64_t tensor_id) {
     GGML_ASSERT(tensor_id >= 0 && tensor_id < gguf_get_n_tensors(ctx));
     return ctx->info[tensor_id].t.ne;
@@ -1412,6 +1419,14 @@ void gguf_add_tensor(
 
     struct gguf_tensor_info ti;
     ti.t = *tensor;
+    bool has_zero_dim = false;
+    for (int j = 0; j < GGML_MAX_DIMS; ++j) {
+        if (tensor->ne[j] == 0) {
+            has_zero_dim = true;
+            break;
+        }
+    }
+    ti.n_dims = has_zero_dim ? GGML_MAX_DIMS : ggml_n_dims(tensor);
     ti.offset = ctx->info.empty() ? 0 :
         ctx->info.back().offset + GGML_PAD(ggml_nbytes(&ctx->info.back().t), ctx->alignment);
     ctx->info.push_back(ti);
@@ -1540,8 +1555,7 @@ struct gguf_writer_base {
     void write_tensor_meta(const struct gguf_tensor_info & info) {
         write(info.t.name);
 
-        // always write all dims: ggml_n_dims() drops dims with ne == 0, which would change the tensor shape
-        const uint32_t n_dims = GGML_MAX_DIMS;
+        const uint32_t n_dims = info.n_dims;
         write(n_dims);
 
         for (uint32_t j = 0; j < n_dims; ++j) {
