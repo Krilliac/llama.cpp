@@ -5,7 +5,17 @@
 #include "convert.cuh"
 #include "fp8.cuh"
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+#if (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080) || (defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT))
+
+#if defined(GGML_USE_HIP)
+#define GGML_CUDA_LT_R_32F     HIP_R_32F
+#define GGML_CUDA_LT_R_16BF    HIP_R_16BF
+#define GGML_CUDA_LT_R_8F_E4M3 HIP_R_8F_E4M3
+#else
+#define GGML_CUDA_LT_R_32F     CUDA_R_32F
+#define GGML_CUDA_LT_R_16BF    CUDA_R_16BF
+#define GGML_CUDA_LT_R_8F_E4M3 CUDA_R_8F_E4M3
+#endif
 
 template <typename src_t>
 struct fp8_abs_src {
@@ -149,7 +159,7 @@ bool ggml_cuda_mul_mat_fp8(
     cublasLtMatrixLayout_t a_desc;
     cublasLtMatrixLayout_t b_desc;
     cublasLtMatrixLayout_t d_desc;
-    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, GGML_CUDA_LT_R_32F));
     const cublasOperation_t trans_a = CUBLAS_OP_T;
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
     CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
@@ -178,28 +188,32 @@ bool ggml_cuda_mul_mat_fp8(
         n_calls     = 1;
     }
 
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, ne00, ne01, ne00));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, ne10, n, ne10));
-    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&d_desc, dst->type == GGML_TYPE_BF16 ? CUDA_R_16BF : CUDA_R_32F, ne0, n, ne0));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, GGML_CUDA_LT_R_8F_E4M3, ne00, ne01, ne00));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, GGML_CUDA_LT_R_8F_E4M3, ne10, n, ne10));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&d_desc, dst->type == GGML_TYPE_BF16 ? GGML_CUDA_LT_R_16BF : GGML_CUDA_LT_R_32F, ne0, n, ne0));
     if (batch_count > 1) {
         fp8_set_batch(a_desc, batch_count, stride_a);
         fp8_set_batch(b_desc, batch_count, ne10*n);
         fp8_set_batch(d_desc, batch_count, ne0*n);
     }
 
-    // TODO: Allow workspace in the heuristic search for potential performance gains.
-    // cuBLASLt takes caller-owned workspace per matmul call.
     cublasLtMatmulPreference_t preference;
     CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+    const size_t max_workspace = 32 * 1024 * 1024;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace)));
     cublasLtMatmulHeuristicResult_t heuristic;
     int returned = 0;
     const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
         ctx.cublaslt_handle(), op_desc, a_desc, b_desc, d_desc, d_desc, preference, 1, &heuristic, &returned);
     CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(preference));
-    if (status != CUBLAS_STATUS_SUCCESS || returned == 0) {
+    if (status != CUBLAS_STATUS_SUCCESS || returned == 0 || heuristic.state != CUBLAS_STATUS_SUCCESS) {
         fp8_destroy_matmul(op_desc, a_desc, b_desc, d_desc);
         return false;
     }
+
+    ggml_cuda_pool_alloc<uint8_t> workspace(ctx.pool());
+    void * workspace_ptr = heuristic.workspaceSize > 0 ? workspace.alloc(heuristic.workspaceSize) : nullptr;
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -208,7 +222,7 @@ bool ggml_cuda_mul_mat_fp8(
         const uint8_t * b = src1_fp8.ptr + i3*ne12*ne11*ne10;
         void * d = (char *) dst->data + i3*dst->nb[3];
         CUBLAS_CHECK(cublasLtMatmul(ctx.cublaslt_handle(), op_desc, &alpha, a, a_desc, b, b_desc,
-            &beta, d, d_desc, d, d_desc, &heuristic.algo, nullptr, 0, stream));
+            &beta, d, d_desc, d, d_desc, &heuristic.algo, workspace_ptr, heuristic.workspaceSize, stream));
     }
 
     fp8_destroy_matmul(op_desc, a_desc, b_desc, d_desc);
