@@ -25,6 +25,7 @@ layout (binding = 1) readonly buffer KF4 {FLOAT_TYPEV4 data_kf4[];};
 layout (binding = 2) readonly buffer VU {uvec4 data_vu[];};
 layout (binding = 2) readonly buffer VF4 {FLOAT_TYPEV4 data_vf4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
@@ -209,6 +210,24 @@ float fl_row_sum(float v) {
     return v;
 }
 
+void fl_rescale2(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0,
+                 inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o1,
+                 const uint32_t ss_base, const uint32_t lr, const uint32_t lc, const float alpha) {
+    fl_sg_barrier();
+    coopMatStore(o0, sshf, ss_base,     fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(o1, sshf, ss_base + 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+    fl_sg_barrier();
+    const uint32_t a0 = ss_base + lr * fl_sstride + lc * (FL_OCPL / 4);
+    const ACC_TYPE a_val = ACC_TYPE(alpha);
+    [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+        sshf[a0 + v]     = sshf[a0 + v]     * a_val;
+        sshf[a0 + 4 + v] = sshf[a0 + 4 + v] * a_val;
+    }
+    fl_sg_barrier();
+    coopMatLoad(o0, sshf, ss_base,     fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(o1, sshf, ss_base + 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+}
+
 void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o, const uint32_t ss_base, const uint32_t lr, const uint32_t lc, const float alpha) {
     fl_sg_barrier();
     coopMatStore(o, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
@@ -286,6 +305,12 @@ void main() {
 
     const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
     const uint32_t v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV;
+    const uint32_t k_offset4 = k_offset / 4;
+    const uint32_t v_offset4 = v_offset / 4;
+    const uint32_t k_stride4 = k_stride / 4;
+    const uint32_t v_stride4 = v_stride / 4;
+    const uint32_t k_tile_stride4 = 16u * k_stride4;
+    const uint32_t v_tile_stride4 = 16u * v_stride4;
     uint32_t m_offset = 0;
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
     fl_mo_offset = mo_stride * i;
@@ -343,11 +368,12 @@ void main() {
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             Sacc[c] = coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
         }
+        const uint32_t k_base4 = k_offset4 + (j * Bc) * k_stride4;
         [[unroll]] for (uint32_t d = 0; d < HSK_pad / 16; ++d) {
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Kb;
                 if (FLIP_DIRECT) {
-                    coopMatLoad(Kb, data_kf4, (k_offset + (j * Bc + c * 16) * k_stride) / 4 + d * 4, k_stride / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(Kb, data_kf4, k_base4 + c * k_tile_stride4 + d * 4, k_stride4, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
                     coopMatLoad(Kb, kvshf, c * 16 * fl_kstride + d * 4, fl_kstride, gl_CooperativeMatrixLayoutColumnMajor);
                 }
@@ -377,9 +403,20 @@ void main() {
         if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
             const uint32_t moff = m_offset + myrow * KV + col0;
             if (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO) {
-                [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    if (k < valid_cols) {
-                        bv[k] += float(data_m[moff + k]);
+                if (!KV_bounds_check) {
+                    const uint32_t moff4 = moff >> 2;
+                    [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
+                        const vec4 mv = vec4(data_mv4[moff4 + v]);
+                        bv[v * 4 + 0] += mv.x;
+                        bv[v * 4 + 1] += mv.y;
+                        bv[v * 4 + 2] += mv.z;
+                        bv[v * 4 + 3] += mv.w;
+                    }
+                } else {
+                    [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+                        if (k < valid_cols) {
+                            bv[k] += float(data_m[moff + k]);
+                        }
                     }
                 }
             }
@@ -409,17 +446,40 @@ void main() {
             M = Mn;
             L *= alpha;
             if (!o_empty) {
-                [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
-                    fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+                if (Bc >= 32 && ((HSV_pad / 16) % 2) == 0) {
+                    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; t += 2) {
+                        fl_rescale2(Oacc[t], Oacc[t + 1], ss_base, lr, lc, alpha);
+                    }
+                } else {
+                    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+                        fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
+                    }
                 }
             }
         }
 
         fl_sg_barrier();
-        [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
-            const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
-            L += pv.x + pv.y + pv.z + pv.w;
-            fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
+#if FL_PACK == 2
+        if (((FL_CPL / 4) % 2) == 0) {
+            const uint32_t row_off = a_base + lr * fl_astride + (lc * (FL_CPL / 4)) / 2;
+            [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; v += 2) {
+                const vec4 pv0 = exp(vec4(s[v * 4 + 0], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+                const vec4 pv1 = exp(vec4(s[v * 4 + 4], s[v * 4 + 5], s[v * 4 + 6], s[v * 4 + 7]) - M);
+                L += (pv0.x + pv0.y) + (pv0.z + pv0.w) + (pv1.x + pv1.y) + (pv1.z + pv1.w);
+                sshf[row_off + v / 2] = vec4(
+                    uintBitsToFloat(packFloat2x16(f16vec2(pv0.xy))),
+                    uintBitsToFloat(packFloat2x16(f16vec2(pv0.zw))),
+                    uintBitsToFloat(packFloat2x16(f16vec2(pv1.xy))),
+                    uintBitsToFloat(packFloat2x16(f16vec2(pv1.zw))));
+            }
+        } else
+#endif
+        {
+            [[unroll]] for (uint32_t v = 0; v < FL_CPL / 4; ++v) {
+                const vec4 pv = exp(vec4(s[v * 4], s[v * 4 + 1], s[v * 4 + 2], s[v * 4 + 3]) - M);
+                L += pv.x + pv.y + pv.z + pv.w;
+                fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
+            }
         }
         fl_sg_barrier();
 
@@ -428,11 +488,12 @@ void main() {
             fl_load_a(Pa[c], a_base + c * (4 / FL_PACK));
         }
 
+        const uint32_t v_base4 = v_offset4 + (j * Bc) * v_stride4;
         [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
                 coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
                 if (FLIP_DIRECT) {
-                    coopMatLoad(Vb, data_vf4, (v_offset + (j * Bc + c * 16) * v_stride) / 4 + t * 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(Vb, data_vf4, v_base4 + c * v_tile_stride4 + t * 4, v_stride4, gl_CooperativeMatrixLayoutRowMajor);
                 } else if (FL_VT) {
                     coopMatLoad(Vb, kvshf, fl_kvbuf + t * 16 * fl_vtstride + c * 4, fl_vtstride, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
@@ -473,15 +534,39 @@ void main() {
         o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + myrow * p.ne1 * HSV) / 4;
     }
 
-    [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
-        fl_sg_barrier();
-        coopMatStore(Oacc[t], sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
-        fl_sg_barrier();
-        [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
-            const uint32_t d4 = t * 4 + lc * (FL_OCPL / 4) + v;
-            const vec4 o = vec4(sshf[ss_base + lr * fl_sstride + lc * (FL_OCPL / 4) + v]) * oscale;
-            if (myrow < N && d4 < HSV / 4) {
-                data_ov4[o_row_offset + d4] = D_TYPEV4(o);
+    if (Bc >= 32 && ((HSV_pad / 16) % 2) == 0) {
+        [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; t += 2) {
+            fl_sg_barrier();
+            coopMatStore(Oacc[t],     sshf, ss_base,     fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(Oacc[t + 1], sshf, ss_base + 4, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+            fl_sg_barrier();
+            const uint32_t s_row = ss_base + lr * fl_sstride + lc * (FL_OCPL / 4);
+            [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+                const uint32_t d4_0 = t * 4 + lc * (FL_OCPL / 4) + v;
+                const uint32_t d4_1 = d4_0 + 4;
+                const vec4 o0 = vec4(sshf[s_row + v])     * oscale;
+                const vec4 o1 = vec4(sshf[s_row + 4 + v]) * oscale;
+                if (myrow < N) {
+                    if (d4_0 < HSV / 4) {
+                        data_ov4[o_row_offset + d4_0] = D_TYPEV4(o0);
+                    }
+                    if (d4_1 < HSV / 4) {
+                        data_ov4[o_row_offset + d4_1] = D_TYPEV4(o1);
+                    }
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint32_t t = 0; t < HSV_pad / 16; ++t) {
+            fl_sg_barrier();
+            coopMatStore(Oacc[t], sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+            fl_sg_barrier();
+            [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+                const uint32_t d4 = t * 4 + lc * (FL_OCPL / 4) + v;
+                const vec4 o = vec4(sshf[ss_base + lr * fl_sstride + lc * (FL_OCPL / 4) + v]) * oscale;
+                if (myrow < N && d4 < HSV / 4) {
+                    data_ov4[o_row_offset + d4] = D_TYPEV4(o);
+                }
             }
         }
     }

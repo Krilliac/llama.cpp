@@ -207,6 +207,33 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     return fattn_mma_config(32, 1, 0, 0, 0, 0, 0, false);
 }
 
+static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_rdna4(const int DKQ, const int DV, const int ncols) {
+    // RDNA4 (gfx1200) has 128-bit WMMA (half RDNA3 register footprint) and 64 KiB LDS/CU.
+    // Combined with swizzled LDS tiles and transposed V staging, DKQ=64/128 fit 3 blocks/CU
+    // and DKQ=256 avoids massive VGPR spilling by using 128 threads with 64-half2 KV tiles.
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 3,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 128, 3,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 32, 128, 3,  64,  32,  32,  32, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 64, 128, 3,  64,  32,  32,  32, 1, true);
+
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128,  8,  64, 4,  32,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16,  64, 4,  32,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 3,  64,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 3,  64,  64,  64,  64, 1, true);
+
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 4,  32,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 4,  32,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 32, 128, 3,  64,  96,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 64, 128, 3,  64,  96,  64,  64, 1, true);
+
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256,  8,  64, 2,  32, 128, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 16,  64, 2,  32, 128, 128, 128, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 256, 1,  64,  64,  64,  64, 1, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 256, 1,  64,  64,  64,  64, 1, true);
+
+    return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols);
+}
+
 static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_cdna(const int DKQ, const int DV, const int ncols) {
     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 40,  40,  8, 256, 2,  64,  24,  24,  24, 1, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 40,  40, 16, 256, 2,  64,  24,  24,  24, 1, true);
@@ -279,6 +306,9 @@ static __host__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, c
     if (amd_mfma_available(cc)) {
         return ggml_cuda_fattn_mma_get_config_cdna(DKQ, DV, ncols);
     }
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return ggml_cuda_fattn_mma_get_config_rdna4(DKQ, DV, ncols);
+    }
     if (amd_wmma_available(cc)) {
         return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols);
     }
@@ -295,6 +325,8 @@ static constexpr __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config(cons
     return ggml_cuda_fattn_mma_get_config_cdna(DKQ, DV, ncols);
 #elif defined(VOLTA_MMA_AVAILABLE)
     return ggml_cuda_fattn_mma_get_config_volta(DKQ, DV, ncols);
+#elif defined(RDNA4)
+    return ggml_cuda_fattn_mma_get_config_rdna4(DKQ, DV, ncols);
 #elif defined(AMD_WMMA_AVAILABLE)
     return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols);
 #else
@@ -385,17 +417,17 @@ static __host__ int get_cols_per_warp(const int cc) {
 }
 
 static __host__ bool ggml_cuda_fattn_mma_get_swizzled(const int DKQ, const int DV, const int ncols, const int cc) {
-    return turing_mma_available(cc) &&
+    return (turing_mma_available(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) &&
         ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols, cc) % 32 == 0 && ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols, cc) % 32 == 0;
 }
 
 static constexpr __device__ bool ggml_cuda_fattn_mma_get_swizzled(const int DKQ, const int DV, const int ncols) {
-#ifdef TURING_MMA_AVAILABLE
+#if defined(TURING_MMA_AVAILABLE) || defined(RDNA4)
     return ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols) % 32 == 0 && ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols) % 32 == 0;
 #else
     GGML_UNUSED_VARS(DKQ, DV, ncols);
     return false;
-#endif // TURING_MMA_AVAILABLE
+#endif // defined(TURING_MMA_AVAILABLE) || defined(RDNA4)
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -417,6 +449,97 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+
+#if defined(RDNA4)
+// Bank-conflict-free V^T swizzle periodic every 32 V-rows: (v_row >> 3) & 3u is invariant to i_VKQ_0 multiples of 32,
+// so i_VKQ_0 * 32 folds into ds_load_b128's immediate offset (eliminating LICM VGPR address spills).
+static __device__ __forceinline__ uint32_t fattn_rdna4_vt_swz(const uint32_t c, const uint32_t v_row) {
+    return c ^ ((((v_row >> 3) & 3u) ^ v_row) & 7u);
+}
+
+// Load V from global memory and store transposed + bank-conflict-free swizzled into tile_V_T [2*nbatch_V2][nbatch_fa/2].
+// Enables every warp to read T_A_VKQ with 2x ds_load_b128 and zero VALU unpack instead of 8x ds_load_b32 + __lows2half2/__highs2half2.
+template <int warp_size, int nwarps, int nbatch_fa, int nbatch_V2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_load_tile_V_trans_rdna4(
+        const half2 * const __restrict__ V_h2, half2 * const __restrict__ tile_V_T,
+        const int stride_V, const int k_VKQ_0, const int k_VKQ_sup) {
+    static_assert(nbatch_fa == 64, "bad nbatch_fa");
+    static_assert(nbatch_V2 % 4 == 0, "bad nbatch_V2");
+    constexpr int nthreads     = nwarps * warp_size;
+    constexpr int n_v_chunks   = nbatch_V2 / 4;
+    constexpr int n_r_groups   = nthreads / n_v_chunks;
+    constexpr int rows_per_thr = nbatch_fa / n_r_groups;
+    static_assert(nthreads % n_v_chunks == 0, "bad nthreads");
+    static_assert(rows_per_thr == 4 || rows_per_thr == 8, "bad rows_per_thr");
+
+    const int tid     = threadIdx.y * warp_size + threadIdx.x;
+    const int v_chunk = tid % n_v_chunks;
+    const int r_group = tid / n_v_chunks;
+    const int r0      = r_group * rows_per_thr;
+
+    // Process 4 rows at a time (16 temp VGPRs instead of 32) to prevent VGPR spills while keeping ds_store_b64.
+#pragma unroll
+    for (int dr_base = 0; dr_base < rows_per_thr; dr_base += 4) {
+        __align__(16) uint32_t reg[4][4];
+#pragma unroll
+        for (int dr = 0; dr < 4; ++dr) {
+            const int r = r0 + dr_base + dr;
+            if (!oob_check || r < k_VKQ_sup) {
+                ggml_cuda_memcpy_1<16>(reg[dr], V_h2 + int64_t(k_VKQ_0 + r)*stride_V + v_chunk*4);
+            } else {
+                reg[dr][0] = 0u;
+                reg[dr][1] = 0u;
+                reg[dr][2] = 0u;
+                reg[dr][3] = 0u;
+            }
+        }
+
+        const uint32_t c_chunk = rows_per_thr == 8 ? uint32_t(r_group) : uint32_t(r_group >> 1);
+        const uint32_t c_sub   = rows_per_thr == 8 ? uint32_t(dr_base >> 1) : uint32_t((r_group & 1) * 2);
+
+#pragma unroll
+        for (int dk = 0; dk < 4; ++dk) {
+            const uint32_t v_even = uint32_t(v_chunk * 8 + 2 * dk);
+            const uint32_t v_odd  = v_even + 1u;
+            __align__(8) uint32_t even_pack[2];
+            __align__(8) uint32_t odd_pack[2];
+            even_pack[0] = ggml_hip_perm(reg[1][dk], reg[0][dk], 0x05040100u);
+            even_pack[1] = ggml_hip_perm(reg[3][dk], reg[2][dk], 0x05040100u);
+            odd_pack[0]  = ggml_hip_perm(reg[1][dk], reg[0][dk], 0x07060302u);
+            odd_pack[1]  = ggml_hip_perm(reg[3][dk], reg[2][dk], 0x07060302u);
+            ggml_cuda_memcpy_1<8>(tile_V_T + v_even * 32u + fattn_rdna4_vt_swz(c_chunk, v_even) * 4u + c_sub, even_pack);
+            ggml_cuda_memcpy_1<8>(tile_V_T + v_odd  * 32u + fattn_rdna4_vt_swz(c_chunk, v_odd ) * 4u + c_sub, odd_pack);
+        }
+        if constexpr (rows_per_thr > 4) {
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+}
+
+template <int stride, int I, typename T, data_layout dl>
+static __device__ __forceinline__ void load_ldmatrix_trans_swizzled_rdna4(
+        tile<I, 8, T, dl> & t, const T * __restrict__ xs0, const int offset) {
+    if constexpr (I == 32) {
+#pragma unroll
+        for (int l0 = 0; l0 < t.ne/2; ++l0) {
+            uint32_t tmp[2];
+#pragma unroll
+            for (int o = 0; o < 2; ++o) {
+                const int j = 2*t.get_j(l0) + o;
+                int offset_ij = offset + j*stride + t.get_i(l0)/2;
+                offset_ij = ggml_cuda_mma::swizzle<stride, T>(offset_ij, j);
+                memcpy(&tmp[o], &xs0[offset_ij], sizeof(uint32_t));
+            }
+            const uint32_t lo = ggml_hip_perm(tmp[1], tmp[0], 0x05040100u);
+            const uint32_t hi = ggml_hip_perm(tmp[1], tmp[0], 0x07060302u);
+            memcpy(&t.x[l0],          &lo, sizeof(T));
+            memcpy(&t.x[l0 + t.ne/2], &hi, sizeof(T));
+        }
+    } else {
+        load_ldmatrix_trans_swizzled<stride>(t, xs0, offset);
+    }
+}
+#endif // defined(RDNA4)
 
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
@@ -486,6 +609,26 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
             ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + 2*i);
         }
     } else {
+#if defined(RDNA4)
+        if constexpr (nbatch_fa == 64 && warp_size == 32) {
+            if ((((uintptr_t) mask_h) & 15) == 0 && (stride_mask & 7) == 0) {
+                // Vectorized 16B mask load (8 halfs/lane -> 4 rows/warp, 4x fewer loads and fastmodulos than half2).
+                constexpr int cols_per_warp = 4;
+                constexpr int stride_j = nwarps * cols_per_warp;
+                const int i = 8 * (threadIdx.x & 7);
+#pragma unroll
+                for (int j1 = 0; j1 < ncols1; j1 += stride_j) {
+                    const int j_sram = j1 + threadIdx.y*cols_per_warp + (threadIdx.x >> 3);
+                    if (j1 + stride_j > ncols1 && j_sram >= ncols1) {
+                        break;
+                    }
+                    const int j_vram = fastmodulo(j0 + j_sram, ne01);
+                    ggml_cuda_memcpy_1<16>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
+                }
+                return;
+            }
+        }
+#endif // defined(RDNA4)
 #pragma unroll
         for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
             const int j_sram = j1 + threadIdx.y;
@@ -499,7 +642,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
             for (int i0 = 0; i0 < nbatch_fa; i0 += 2*warp_size) {
                 const int i = i0 + 2*threadIdx.x;
 
-                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
+                ggml_cuda_memcpy_1<sizeof(half2), 2>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + k_VKQ_0 + i);
             }
         }
     }
@@ -609,24 +752,49 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
         // Calculate tile of KQ:
         if constexpr (Q_in_reg) {
-#pragma unroll
-            for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
-                const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
+#if defined(RDNA4)
+            if constexpr (swz && T_A_KQ::I == 16 && T_A_KQ::J == 8) {
+                // Factor row-tile (i_KQ_0) and 128B-chunk (k_hi) outside swizzle so they fold into ds_load_b128 immediates
+                // instead of LICM hoisting 32 separate VGPR addresses and spilling.
+                const int lane_i = threadIdx.x % 16;
+                const int lane_j = (threadIdx.x / 16) * 4;
+                const int lane_swz = (lane_i & 7) << 2;
+                const half2 * const tile_K_lane = tile_K + ((threadIdx.y % np)*T_A_KQ::I + lane_i)*stride_tile_K;
 #pragma unroll
                 for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
-                    T_A_KQ K_A;
-                    load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
-                    if constexpr (cols_per_warp == 8) {
+                    const int k_rel = k_KQ_0 - k0_start;
+                    const int k_hi  = k_rel & ~31;
+                    const int k_lo  = k_rel & 31;
+                    const half2 * const tile_K_col = tile_K_lane + ((k_lo + lane_j) ^ lane_swz);
+#pragma unroll
+                    for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
+                        T_A_KQ K_A;
+                        ggml_cuda_memcpy_1<16>(K_A.x, tile_K_col + i_KQ_00*stride_tile_K + k_hi);
                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
-                    } else {
-                        // Wide version of KQ_C is column-major
+                    }
+                }
+            } else
+#endif // defined(RDNA4)
+            {
+#pragma unroll
+                for (int i_KQ_00 = 0; i_KQ_00 < nbatch_fa; i_KQ_00 += np*T_A_KQ::I) {
+                    const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
+#pragma unroll
+                    for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
+                        T_A_KQ K_A;
+                        load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
+                        if constexpr (cols_per_warp == 8) {
+                            mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                        } else {
+                            // Wide version of KQ_C is column-major
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
-                        // AMD matrix C is column-major.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
+                            // AMD matrix C is column-major.
+                            mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
 #else
-                        // swap A and B for CUDA.
-                        mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[k_KQ_0/T_A_KQ::J], K_A);
+                            // swap A and B for CUDA.
+                            mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[k_KQ_0/T_A_KQ::J], K_A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                        }
                     }
                 }
             }
@@ -943,6 +1111,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
 
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
+#if defined(RDNA4)
+    constexpr bool use_v_trans_rdna4 = !V_is_K_view && !use_sparse && !KV_indirection && (nstages <= 1) &&
+        (DVp == DV) && (nbatch_fa == 64) && (T_A_VKQ::I == 32) && (T_A_VKQ::J == 8) &&
+        (nbatch_V2 % 4 == 0) && ((nwarps * warp_size) % (nbatch_V2 / 4) == 0) &&
+        (nbatch_fa % (nwarps * warp_size / (nbatch_V2 / 4)) == 0) &&
+        ((nbatch_fa / (nwarps * warp_size / (nbatch_V2 / 4))) == 4 ||
+         (nbatch_fa / (nwarps * warp_size / (nbatch_V2 / 4))) == 8) &&
+        std::is_same_v<T_V, half2>;
+#else
+    constexpr bool use_v_trans_rdna4 = false;
+#endif // defined(RDNA4)
 #pragma unroll
     for (int i0_start = 0; i0_start < DVp; i0_start += 2*nbatch_V2) {
         static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
@@ -952,38 +1131,80 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             // An explicit DVp == DV short-circuit is needed here because the compiler may decide not to unroll the loop if the body is too large:
             const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
-                constexpr bool use_cp_async = nstages == 1;
-                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
-                if (use_cp_async) {
-                    cp_async_wait_all();
+#if defined(RDNA4)
+                if constexpr (use_v_trans_rdna4) {
+                    flash_attn_load_tile_V_trans_rdna4<warp_size, nwarps, nbatch_fa, nbatch_V2, oob_check>
+                        (V_h2 + i0_start/2, tile_V, stride_V, k_VKQ_0, k_VKQ_sup);
+                    __syncthreads();
+                } else
+#endif // defined(RDNA4)
+                {
+                    constexpr bool use_cp_async = nstages == 1;
+                    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                        (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                    if (use_cp_async) {
+                        cp_async_wait_all();
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
         }
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
 
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
-#pragma unroll
-        for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
-            static_assert((nbatch_fa/2) % (np*T_A_VKQ::J) == 0, "bad loop size");
+#if defined(RDNA4)
+        if constexpr (use_v_trans_rdna4) {
+            // Factor i_VKQ_0 out of swizzle so (i_VKQ_0 - i0_start) * 32 folds into ds_load_b128's immediate offset.
+            const uint32_t v_loc_even = uint32_t((threadIdx.x % 16) * 2);
+            const uint32_t v_loc_odd  = v_loc_even + 1u;
+            const half2 * const tile_V_even0 = tile_V + v_loc_even * 32u;
+            const half2 * const tile_V_odd0  = tile_V + v_loc_odd  * 32u;
 #pragma unroll
             for (int k00 = 0; k00 < nbatch_fa/2; k00 += np*T_A_VKQ::J) {
                 const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::J;
+                const uint32_t c_chunk = uint32_t((k0 / 4) + (threadIdx.x / 16));
+                const uint32_t swz_e   = fattn_rdna4_vt_swz(c_chunk, v_loc_even) * 4u;
+                const uint32_t swz_o   = (fattn_rdna4_vt_swz(c_chunk, v_loc_even) ^ 1u) * 4u;
+                const half2 * const ptr_e = tile_V_even0 + swz_e;
+                const half2 * const ptr_o = tile_V_odd0  + swz_o;
+                const int b_idx = k00 / (np*T_A_VKQ::J);
+#pragma unroll
+                for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
+                    const uint32_t v_imm = uint32_t(i_VKQ_0 - i0_start) * 32u;
+                    T_A_VKQ A;
+                    ggml_cuda_memcpy_1<16>(&A.x[0], ptr_e + v_imm);
+                    ggml_cuda_memcpy_1<16>(&A.x[4], ptr_o + v_imm);
+                    mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[b_idx]);
+                }
+            }
+        } else
+#endif // defined(RDNA4)
+        {
+#pragma unroll
+            for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
+                static_assert((nbatch_fa/2) % (np*T_A_VKQ::J) == 0, "bad loop size");
+#pragma unroll
+                for (int k00 = 0; k00 < nbatch_fa/2; k00 += np*T_A_VKQ::J) {
+                    const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::J;
 
-                T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
-                load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
-                if constexpr (T_B_KQ::I == 8) {
-                    mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
-                } else {
-                    // Wide version of VKQ_C is column-major.
-#if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
-                    // AMD matrix C is column-major.
-                    mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+                    T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
+#if defined(RDNA4)
+                    load_ldmatrix_trans_swizzled_rdna4<stride_tile_V>(A, tile_V, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
 #else
-                    // swap A and B for CUDA.
-                    mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], B[k00/(np*T_A_VKQ::J)], A);
+                    load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
+#endif // defined(RDNA4)
+                    if constexpr (T_B_KQ::I == 8) {
+                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+                    } else {
+                        // Wide version of VKQ_C is column-major.
+#if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                        // AMD matrix C is column-major.
+                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
+#else
+                        // swap A and B for CUDA.
+                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], B[k00/(np*T_A_VKQ::J)], A);
 #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                    }
                 }
             }
         }
@@ -1398,21 +1619,27 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
     } else if constexpr (ncols2 == 1 || use_sparse) {
-        constexpr bool oob_check = true;
+#if defined(RDNA4)
+        // All tiles before kb0_stop - 1 are full in-bounds tiles when !use_sparse; only last_iter needs OOB checks.
+        constexpr bool oob_check_loop = use_sparse;
+#else
+        constexpr bool oob_check_loop = true;
+#endif // defined(RDNA4)
         for (; kb0 < kb0_stop-1; ++kb0) {
             constexpr bool last_iter = false;
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check_loop,
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
         }
+        constexpr bool oob_check_last = true;
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
         flash_attn_ext_f16_iter
-            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check_last,
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
