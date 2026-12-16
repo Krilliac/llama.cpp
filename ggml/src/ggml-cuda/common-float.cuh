@@ -121,6 +121,27 @@ static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(flo
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+static __device__ __forceinline__ uint32_t ggml_cuda_fp32x4_to_f8_e4m3x4(float v0, float v1, float v2, float v3) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t lo = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(v0, v1), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(v2, v3), __NV_SATFINITE, __NV_E4M3);
+    return lo | (hi << 16);
+#elif defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(FP8_AVAILABLE) && (defined(RDNA4) || defined(CDNA4))
+    // Clamp non-NaN values to [-448, 448] (SATFINITE), preserving NaN, and pack 4x f32 -> 4x OCP E4M3 via two v_cvt_pk_fp8_f32 instructions.
+    const auto clamp_e4m3 = [](float v) -> float {
+        return isnan(v) ? v : __builtin_amdgcn_fmed3f(v, -448.0f, 448.0f);
+    };
+    uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v0), clamp_e4m3(v1), 0u, false);
+    packed = __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v2), clamp_e4m3(v3), packed, true);
+    return packed;
+#else
+    return  (uint32_t) ggml_cuda_fp32_to_f8_e4m3(v0)
+         | ((uint32_t) ggml_cuda_fp32_to_f8_e4m3(v1) << 8)
+         | ((uint32_t) ggml_cuda_fp32_to_f8_e4m3(v2) << 16)
+         | ((uint32_t) ggml_cuda_fp32_to_f8_e4m3(v3) << 24);
+#endif
+}
+
 static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
 #if defined(BLACKWELL_MMA_AVAILABLE) // This is used for NVFP4 subblock scale quantizations only
     if (!(x > 0.0f)) {

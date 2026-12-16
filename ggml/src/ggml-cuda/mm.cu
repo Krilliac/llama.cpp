@@ -457,6 +457,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+        if (!bad_padding_clear && src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+            const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
+            const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
+            if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
+                return weight_scale != nullptr;
+            }
+        }
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
