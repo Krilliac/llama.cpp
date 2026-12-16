@@ -535,6 +535,252 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 }
 #endif // !defined(GGML_USE_HIP)
 
+#if defined(GGML_USE_HIP)
+struct alignas(16) mmvf_half8 {
+    half2 v[4];
+};
+static_assert(sizeof(mmvf_half8) == 16, "mmvf_half8 must be 16 bytes");
+
+// RDNA 4 Wave32 F16 matvec: 4 independent warps/block, zero LDS, zero __syncthreads(),
+// 128-bit vectorized loads (8 halfs + 2x float4 per lane), readfirstlane SGPR row bases,
+// and compile-time gate specialization (<=30 VGPRs for 100% wave occupancy on RDNA 4).
+template <typename type_acc, bool has_fusion, bool has_gate, int rows_per_warp, int nwarps_block = 4>
+static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
+        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
+        const int ncols, const int nrows, const int64_t stride_row) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (warp_size != 32) {
+        NO_DEVICE_CODE;
+        return;
+    }
+
+    const int lane = threadIdx.x;
+#ifdef __HIP_DEVICE_COMPILE__
+    const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.y);
+#else
+    const int warp_id = threadIdx.y;
+#endif
+    const int row0 = (blockIdx.x * nwarps_block + warp_id) * rows_per_warp;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    const int ncols8 = ncols / 8;
+    const float4 * __restrict__ y4 = reinterpret_cast<const float4 *>(y_ptr);
+
+    bool use_bias      = false;
+    bool use_gate_bias = false;
+    ggml_glu_op glu_op = ggml_glu_op::GGML_GLU_OP_SWIGLU;
+    float glu_limit    = 0.0f;
+    const half  * __restrict__ gate_x    = nullptr;
+    const float * __restrict__ x_bias    = nullptr;
+    const float * __restrict__ gate_bias = nullptr;
+
+    if constexpr (has_fusion) {
+        use_bias      = fusion.x_bias != nullptr;
+        use_gate_bias = has_gate && (fusion.gate_bias != nullptr);
+        glu_op        = fusion.glu_op;
+        glu_limit     = fusion.glu_limit;
+        if constexpr (has_gate) {
+            gate_x = static_cast<const half *>(fusion.gate);
+        }
+        if (use_bias) {
+            x_bias = static_cast<const float *>(fusion.x_bias);
+        }
+        if (use_gate_bias) {
+            gate_bias = static_cast<const float *>(fusion.gate_bias);
+        }
+    }
+
+    const mmvf_half8 * x8_rows[rows_per_warp];
+    [[maybe_unused]] const mmvf_half8 * gate8_rows[rows_per_warp];
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        x8_rows[r] = reinterpret_cast<const mmvf_half8 *>(x_ptr + int64_t(row0 + r) * stride_row);
+        if constexpr (has_gate) {
+            gate8_rows[r] = reinterpret_cast<const mmvf_half8 *>(gate_x + int64_t(row0 + r) * stride_row);
+        }
+    }
+
+    float sumf[rows_per_warp];
+    [[maybe_unused]] float sumf_gate[rows_per_warp];
+
+    if constexpr (std::is_same_v<type_acc, float>) {
+        float sumf0[rows_per_warp];
+        float sumf1[rows_per_warp];
+        [[maybe_unused]] float sumf_gate0[rows_per_warp];
+        [[maybe_unused]] float sumf_gate1[rows_per_warp];
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            sumf0[r] = 0.0f;
+            sumf1[r] = 0.0f;
+            if constexpr (has_gate) {
+                sumf_gate0[r] = 0.0f;
+                sumf_gate1[r] = 0.0f;
+            }
+        }
+
+        const auto accum_step_f32 = [&](const int col8) {
+            const float4 yv0 = y4[2 * col8];
+            const float4 yv1 = y4[2 * col8 + 1];
+#pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const mmvf_half8 xh = x8_rows[r][col8];
+                const float2 xf0 = __half22float2(xh.v[0]);
+                const float2 xf1 = __half22float2(xh.v[1]);
+                const float2 xf2 = __half22float2(xh.v[2]);
+                const float2 xf3 = __half22float2(xh.v[3]);
+                ggml_cuda_mad(sumf0[r], xf0.x, yv0.x);
+                ggml_cuda_mad(sumf1[r], xf0.y, yv0.y);
+                ggml_cuda_mad(sumf0[r], xf1.x, yv0.z);
+                ggml_cuda_mad(sumf1[r], xf1.y, yv0.w);
+                ggml_cuda_mad(sumf0[r], xf2.x, yv1.x);
+                ggml_cuda_mad(sumf1[r], xf2.y, yv1.y);
+                ggml_cuda_mad(sumf0[r], xf3.x, yv1.z);
+                ggml_cuda_mad(sumf1[r], xf3.y, yv1.w);
+
+                if constexpr (has_gate) {
+                    const mmvf_half8 gh = gate8_rows[r][col8];
+                    const float2 gf0 = __half22float2(gh.v[0]);
+                    const float2 gf1 = __half22float2(gh.v[1]);
+                    const float2 gf2 = __half22float2(gh.v[2]);
+                    const float2 gf3 = __half22float2(gh.v[3]);
+                    ggml_cuda_mad(sumf_gate0[r], gf0.x, yv0.x);
+                    ggml_cuda_mad(sumf_gate1[r], gf0.y, yv0.y);
+                    ggml_cuda_mad(sumf_gate0[r], gf1.x, yv0.z);
+                    ggml_cuda_mad(sumf_gate1[r], gf1.y, yv0.w);
+                    ggml_cuda_mad(sumf_gate0[r], gf2.x, yv1.x);
+                    ggml_cuda_mad(sumf_gate1[r], gf2.y, yv1.y);
+                    ggml_cuda_mad(sumf_gate0[r], gf3.x, yv1.z);
+                    ggml_cuda_mad(sumf_gate1[r], gf3.y, yv1.w);
+                }
+            }
+        };
+
+        for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
+            accum_step_f32(col8);
+        }
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            sumf[r] = sumf0[r] + sumf1[r];
+            if constexpr (has_gate) {
+                sumf_gate[r] = sumf_gate0[r] + sumf_gate1[r];
+            }
+        }
+    } else {
+#ifdef FP16_AVAILABLE
+        half2 sumh0[rows_per_warp];
+        half2 sumh1[rows_per_warp];
+        [[maybe_unused]] half2 sumh_gate0[rows_per_warp];
+        [[maybe_unused]] half2 sumh_gate1[rows_per_warp];
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            sumh0[r] = make_half2(0.0f, 0.0f);
+            sumh1[r] = make_half2(0.0f, 0.0f);
+            if constexpr (has_gate) {
+                sumh_gate0[r] = make_half2(0.0f, 0.0f);
+                sumh_gate1[r] = make_half2(0.0f, 0.0f);
+            }
+        }
+
+        const auto accum_step_f16 = [&](const int col8) {
+            const float4 yv0 = y4[2 * col8];
+            const float4 yv1 = y4[2 * col8 + 1];
+            const half2 yh0 = make_half2(yv0.x, yv0.y);
+            const half2 yh1 = make_half2(yv0.z, yv0.w);
+            const half2 yh2 = make_half2(yv1.x, yv1.y);
+            const half2 yh3 = make_half2(yv1.z, yv1.w);
+#pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const mmvf_half8 xh = x8_rows[r][col8];
+                sumh0[r] += xh.v[0] * yh0;
+                sumh1[r] += xh.v[1] * yh1;
+                sumh0[r] += xh.v[2] * yh2;
+                sumh1[r] += xh.v[3] * yh3;
+
+                if constexpr (has_gate) {
+                    const mmvf_half8 gh = gate8_rows[r][col8];
+                    sumh_gate0[r] += gh.v[0] * yh0;
+                    sumh_gate1[r] += gh.v[1] * yh1;
+                    sumh_gate0[r] += gh.v[2] * yh2;
+                    sumh_gate1[r] += gh.v[3] * yh3;
+                }
+            }
+        };
+
+        for (int col8 = lane; col8 < ncols8; col8 += warp_size) {
+            accum_step_f16(col8);
+        }
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            const half2 sh = sumh0[r] + sumh1[r];
+            sumf[r] = __low2float(sh) + __high2float(sh);
+            if constexpr (has_gate) {
+                const half2 sg = sumh_gate0[r] + sumh_gate1[r];
+                sumf_gate[r] = __low2float(sg) + __high2float(sg);
+            }
+        }
+#else
+        NO_DEVICE_CODE;
+        return;
+#endif // FP16_AVAILABLE
+    }
+
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        sumf[r] = warp_reduce_sum<warp_size, true>(sumf[r]);
+        if constexpr (has_gate) {
+            sumf_gate[r] = warp_reduce_sum<warp_size, true>(sumf_gate[r]);
+        }
+    }
+
+    if (lane != 0) {
+        return;
+    }
+
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        const int row = row0 + r;
+        float value = sumf[r];
+        if constexpr (has_fusion) {
+            if (use_bias) {
+                value += x_bias[row];
+            }
+            if constexpr (has_gate) {
+                float gate_value = sumf_gate[r];
+                if (use_gate_bias) {
+                    gate_value += gate_bias[row];
+                }
+                switch (glu_op) {
+                    case GGML_GLU_OP_SWIGLU:
+                        value *= ggml_cuda_op_silu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        value *= ggml_cuda_op_gelu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI:
+                        value = ggml_cuda_op_swiglu_oai_single(gate_value, value);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_CLAMP:
+                        value = ggml_cuda_op_swiglu_clamp_single(gate_value, value, glu_limit);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+        dst_ptr[row] = value;
+    }
+
+    if constexpr (!has_fusion) {
+        GGML_UNUSED_VARS(use_bias, use_gate_bias, glu_op, glu_limit, gate_x, x_bias, gate_bias, sumf_gate);
+    } else if constexpr (!has_gate) {
+        GGML_UNUSED_VARS(use_gate_bias, glu_op, glu_limit, gate_x, gate_bias, sumf_gate);
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
     typename T_dst = float>
 static void mul_mat_vec_f_switch_fusion(
@@ -626,6 +872,43 @@ void launch_mul_mat_vec_f_cuda(
         }
     }
 #endif // !defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP)
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, half> &&
+                  std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32 && !ids &&
+                nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                !fusion.x_scale && !fusion.gate_scale &&
+                ncols >= 256 && ncols % 8 == 0 && stride_row % 8 == 0 && nrows >= 128 &&
+                (uintptr_t) x % 16 == 0 && (uintptr_t) y % 16 == 0 &&
+                (!fusion.gate || (uintptr_t) fusion.gate % 16 == 0)) {
+            const bool has_gate_rdna4   = fusion.gate != nullptr;
+            const bool has_fusion_rdna4 = has_gate_rdna4 || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+            constexpr int nwarps_block = 4;
+            const auto launch_rdna4_f16 = [&](auto kfn, const int rpw) {
+                const int rows_per_block = nwarps_block * rpw;
+                const ggml_cuda_kernel_launch_params launch_params = {
+                    dim3((nrows + rows_per_block - 1) / rows_per_block, 1, 1),
+                    dim3(warp_size, nwarps_block, 1), 0, stream};
+                ggml_cuda_kernel_launch(kfn, launch_params, x, y, fusion, dst, (int) ncols, (int) nrows, stride_row);
+            };
+            if (has_gate_rdna4) {
+                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, true, true, 1, nwarps_block>, 1);
+                return;
+            } else if (has_fusion_rdna4) {
+                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, true, false, 1, nwarps_block>, 1);
+                return;
+            } else if (nrows >= 1024 && nrows % 2 == 0) {
+                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, false, false, 2, nwarps_block>, 2);
+                return;
+            } else {
+                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, false, false, 1, nwarps_block>, 1);
+                return;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
