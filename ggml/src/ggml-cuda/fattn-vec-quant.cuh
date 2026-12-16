@@ -108,6 +108,33 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
 
     float sum = 0.0f;
 
+#if defined(RDNA4)
+    if constexpr (nthreads <= QI8_1 && QI8_1 % nthreads == 0) {
+        constexpr int iters_per_blk = QI8_1 / nthreads;
+        const float2 * Q_ds_arr = (const float2 *) Q_ds_v;
+#pragma unroll
+        for (int k_blk = 0; k_blk < int(D/sizeof(int)); k_blk += QI8_1) {
+            const int ib = k_blk / QI8_1;
+            const float K_d = __half2float(K_q4_0[ib].d);
+            const float2 Q_ds = Q_ds_arr[k_blk/nthreads];
+#pragma unroll
+            for (int j = 0; j < iters_per_blk; ++j) {
+                const int k_KQ_0 = k_blk + j*nthreads;
+                const int k_KQ   = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+                const int iqs4   = k_KQ % QI4_0;
+                const int shift  = k_KQ & (QI8_1/2);
+
+                int v;
+                ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
+                v = (v >> shift) & 0x0F0F0F0F;
+                const int sumi = ggml_cuda_dp4a(v, Q_q8[k_KQ_0/nthreads], 0);
+                sum += K_d * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
+            }
+        }
+        return sum;
+    }
+#endif // defined(RDNA4)
+
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
         const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
@@ -262,6 +289,31 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     GGML_UNUSED(Q_v);
 
     float sum = 0.0f;
+
+#if defined(RDNA4)
+    if constexpr (nthreads <= QI8_0 && QI8_0 % nthreads == 0) {
+        constexpr int iters_per_blk = QI8_0 / nthreads;
+        const float2 * Q_ds = (const float2 *) Q_ds_v;
+#pragma unroll
+        for (int k_blk = 0; k_blk < int(D/sizeof(int)); k_blk += QI8_0) {
+            const int ib = k_blk / QI8_0;
+            int sumi = 0;
+#pragma unroll
+            for (int j = 0; j < iters_per_blk; ++j) {
+                const int k_KQ_0 = k_blk + j*nthreads;
+                const int k_KQ   = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+                const int iqs    = k_KQ % QI8_0;
+
+                int v;
+                ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+                sumi = ggml_cuda_dp4a(v, Q_q8[k_KQ_0/nthreads], sumi);
+            }
+            const float Q_d = Q_ds[k_blk/nthreads].x;
+            sum += __half2float(K_q8_0[ib].d) * Q_d * float(sumi);
+        }
+        return sum;
+    }
+#endif // defined(RDNA4)
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {

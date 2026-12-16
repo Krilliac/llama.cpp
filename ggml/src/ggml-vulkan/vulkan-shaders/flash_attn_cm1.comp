@@ -58,9 +58,21 @@ const uint32_t sfshstride = (HSK <= 128) ? (Br / 4 + 2) : Br / 4;
 shared ACC_TYPEV4 sfsh[Bc * sfshstride];
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
-const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2;
 const uint v_cols = MatBc / 4 * row_split; // total cols, 4 vec4s per MatBc * number of subgroups
-const uint vsh_stride = v_cols;
+// Pad vsh_stride by 2 vec4s (16 B) for quantized K/V staging or HSK >= 128 (q_tiles == 1, HSK/HSV <= 256):
+// eliminates 16-way LDS bank conflicts and enables 64-elem (4-dtile) K staging without hurting F16 hs=64 3-WG/CU occupancy.
+// Use bitwise ops (no short-circuit &&/||) so glslang emits pure OpSpecConstantOp without a function-local OpPhi.
+const uint32_t pad_kvsh_bank_u =
+    uint32_t(SHMEM_STAGING == 0) &
+    uint32_t(q_tiles == 1) &
+    (uint32_t(FaTypeK != GGML_TYPE_F16) | uint32_t(FaTypeV != GGML_TYPE_F16) | uint32_t(HSK >= 128)) &
+    uint32_t(HSK <= 256) &
+    uint32_t(HSV <= 256);
+const bool pad_kvsh_bank = (pad_kvsh_bank_u != 0u);
+const uint32_t vsh_stride = pad_kvsh_bank ? (v_cols + 2) : v_cols;
+const uint32_t k_chunk_tiles = (SHMEM_STAGING != 0) ? 1u : (pad_kvsh_bank ? row_split : (row_split >= 2u ? (row_split / 2u) : 1u));
+const uint32_t k_chunk_cols = k_chunk_tiles * (MatBr / 4);
+const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad / 4 : k_chunk_cols) + 2;
 shared FLOAT_TYPEV4 kvsh[(kvsh_stride >= vsh_stride) ? (Bc * kvsh_stride) : (Bc * vsh_stride)];
 
 shared ACC_TYPE slope[Br];
@@ -236,6 +248,17 @@ void main() {
         j_step = p.k_num;
     }
 
+    // Subgroup-uniform flag: skip softmax, Of rescale, Psh writes, and Of accumulation on padding rows (e.g. GQA=2/4/8 decode).
+    const bool sg_rows_active = (GQA_TOK > 1) || (i * Br + tile_row(0) < N);
+    if (!sg_rows_active) {
+        [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+            const uint col = c * cols_per_iter + col_tid;
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
+                Psh[col * psh_stride + tile_row(r) / 4] = FLOAT_TYPEV4(0.0f);
+            }
+        }
+    }
+
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; j += j_step) {
 
@@ -243,6 +266,7 @@ void main() {
             mask_cache[idx] = f16vec4(0);
         }
 
+        bool mask_all_zero = false;
         if (MASK_ENABLE) {
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
@@ -258,6 +282,7 @@ void main() {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
+                bool has_nonzero = false;
                 [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                     uint32_t c = (idx + tid) / (Br / 4);
                     uint32_t r = (idx + tid) % (Br / 4);
@@ -278,6 +303,7 @@ void main() {
                                 mb[k] += v ? b : 0.0;
                             }
                             max_mask = max(max_mask, mv);
+                            has_nonzero = true;
                             mask_cache[idx / WorkGroupSize] = f16vec4(mb);
                         } else if (m_active) {
                             f16vec4 m;
@@ -290,35 +316,47 @@ void main() {
                                             data_m[fold_m_offset[2] + (j * Bc + c)],
                                             data_m[fold_m_offset[3] + (j * Bc + c)]);
                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                                has_nonzero = has_nonzero || any(notEqual(m, f16vec4(0.0)));
                             } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
                                 FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);
                                 m = f16vec4(mv);
                                 max_mask = max(max_mask, float(mv));
+                                has_nonzero = has_nonzero || (float(mv) != 0.0);
+                            } else if (p.gqa_ratio > 1 && GQA_TOK == 1) {
+                                // GQA decode (m_stride == 0): all four rows share one mask value
+                                float16_t mv = data_m[m_offset + (j * Bc + c)];
+                                m = f16vec4(mv);
+                                max_mask = max(max_mask, float(mv));
+                                has_nonzero = has_nonzero || (mv != float16_t(0.0));
                             } else if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
                                 m = f16vec4(data_m[m_offset + (i * Br + r * 4    ) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 1) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 2) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 3) * m_stride + (j * Bc + c)]);
                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                                has_nonzero = has_nonzero || any(notEqual(m, f16vec4(0.0)));
                             } else if (i * Br + r * 4 + 2 < p.nem1) {
                                 m = f16vec4(data_m[m_offset + (i * Br + r * 4    ) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 1) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 2) * m_stride + (j * Bc + c)],
                                             0.0);
                                 max_mask = max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2]));
+                                has_nonzero = has_nonzero || any(notEqual(m, f16vec4(0.0)));
                             } else if (i * Br + r * 4 + 1 < p.nem1) {
                                 m = f16vec4(data_m[m_offset + (i * Br + r * 4    ) * m_stride + (j * Bc + c)],
                                             data_m[m_offset + (i * Br + r * 4 + 1) * m_stride + (j * Bc + c)],
                                             0.0,
                                             0.0);
                                 max_mask = max(max(max_mask, float(m[0])), float(m[1]));
+                                has_nonzero = has_nonzero || any(notEqual(m, f16vec4(0.0)));
                             } else if (i * Br + r * 4 < p.nem1) {
                                 m = f16vec4(data_m[m_offset + (i * Br + r * 4    ) * m_stride + (j * Bc + c)],
                                             0.0,
                                             0.0,
                                             0.0);
                                 max_mask = max(max_mask, float(m[0]));
+                                has_nonzero = has_nonzero || (m[0] != float16_t(0.0));
                             } else {
                                 m = f16vec4(0.0);
                             }
@@ -344,23 +382,29 @@ void main() {
                             }
                             mask_cache[idx / WorkGroupSize] = m;
                         } else if (USE_SPARSE) {
+                            has_nonzero = true;
                             mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
                         }
                     }
                 }
-                // skip the block if the mask is entirely -inf
+                // skip the block if the mask is entirely -inf, and detect all-zero decode blocks to skip sfsh += 0 + barrier
                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
+                bool any_nz = USE_BIAS || subgroupAny(has_nonzero);
                 barrier();
                 if (gl_SubgroupInvocationID == 0) {
-                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
+                    tmpsh[gl_SubgroupID] = all_less ? -2.0f : (any_nz ? 1.0f : 0.0f);
                 }
                 barrier();
-                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
-                    max_mask = max(max_mask, tmpsh[s]);
+                float st_max = tmpsh[0];
+                float st_min = tmpsh[0];
+                [[unroll]] for (uint s = 1; s < gl_NumSubgroups; ++s) {
+                    st_max = max(st_max, tmpsh[s]);
+                    st_min = min(st_min, tmpsh[s]);
                 }
-                if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                if (st_max < -1.0f) {
                     continue;
                 }
+                mask_all_zero = (st_min == 0.0f && st_max == 0.0f);
             }
         }
 
@@ -403,79 +447,106 @@ void main() {
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
-        uint32_t k_rows[(Bc * MatBr / 4 + WorkGroupSize - 1) / WorkGroupSize];
-        bool k_act[k_rows.length()];
-        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
-            [[unroll]] for (uint32_t i = 0; i < k_rows.length(); ++i) {
-                const uint32_t row = (i * WorkGroupSize + tid) / (MatBr / 4);
-                k_act[i] = row < Bc && fa_kv_index(j * Bc + row, k_rows[i]);
-            }
-        }
-
-        [[unroll]] for (uint32_t d = 0; d < d_tiles; ++d) {
-            // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
-            // If not, K is loaded directly from global memory if aligned, otherwise
-            // staged through a Bc * MatBr size staging buffer.
-            // If K is a quant type, then it is always staged for dequantization.
-            if (SHMEM_STAGING == 0) {
-            // For quants we always need to dequant into kvsh; for f16/bf16 we can load
-            // directly from global memory when alignment / bounds allow it.
-            const bool stage_k = USE_DECODE_K || KV_bounds_check || GATHER_KV || d * 16 + 16 > HSK;
+        [[unroll]] for (uint32_t d_base = 0; d_base < d_tiles; d_base += k_chunk_tiles) {
+            const bool stage_k = (SHMEM_STAGING == 0) &&
+                (USE_DECODE_K || KV_bounds_check || GATHER_KV || (d_base + k_chunk_tiles) * 16 > HSK);
             if (stage_k) {
                 barrier();
-                [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
-                    uint32_t col_vec = (idx + tid) % (MatBr / 4);
-                    uint32_t row = (idx + tid) / (MatBr / 4);
-                    if (idx + tid < Bc * MatBr / 4) {
-                        FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
-                        uint32_t kcol = k_rows[idx / WorkGroupSize];
-                        bool kv_active = k_act[idx / WorkGroupSize];
-                        if (!USE_KV_ROWS) {
-                            kv_active = fa_kv_index(j * Bc + row, kcol);
-                        }
-                        if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
-                            if (USE_DECODE_K) {
-                                uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
-                                uint ib = coord / BLOCK_SIZE_K;
-                                uint iqs = (coord % BLOCK_SIZE_K);
-                                K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
-                            } else
-#endif
-                            {
-                                K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * 16 / 4 + col_vec]);
+                if (WorkGroupSize == 256 && Bc == 64 && k_chunk_cols == 16 &&
+                    (FaTypeK == GGML_TYPE_Q8_0 || FaTypeK == GGML_TYPE_Q4_0)) {
+                    const uint32_t row = tid >> 2;
+                    const uint32_t hb = tid & 3u;
+                    const uint32_t elem_col = d_base * 16u + hb * 16u;
+                    const uint32_t sh_base = row * kvsh_stride + hb * 4u;
+                    uint32_t kcol;
+                    const bool kv_active = fa_kv_index(j * Bc + row, kcol);
+                    if (kv_active && elem_col < HSK) {
+                        const uint32_t ib = k_offset + kcol * k_stride + (elem_col >> 5);
+                        if (FaTypeK == GGML_TYPE_Q8_0) {
+                            const FLOAT_TYPE d_sc = FLOAT_TYPE(k_packed_q8_0.data[ib].d);
+                            const uint32_t qs_base = (hb & 1u) * 8u;
+                            [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                                const i8vec2 v0 = unpack8(int32_t(k_packed_q8_0.data[ib].qs[qs_base + q * 2u     ])).xy;
+                                const i8vec2 v1 = unpack8(int32_t(k_packed_q8_0.data[ib].qs[qs_base + q * 2u + 1u])).xy;
+                                kvsh[sh_base + q] = d_sc * FLOAT_TYPEV4(v0.x, v0.y, v1.x, v1.y);
+                            }
+                        } else {
+                            const FLOAT_TYPE d_sc = FLOAT_TYPE(k_packed_q4_0.data[ib].d);
+                            const uint32_t shift = (hb & 1u) << 2;
+                            [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                                const uint32_t vui_lo = uint32_t(k_packed_q4_0.data[ib].qs[q * 2u     ]) >> shift;
+                                const uint32_t vui_hi = uint32_t(k_packed_q4_0.data[ib].qs[q * 2u + 1u]) >> shift;
+                                const FLOAT_TYPEV4 nibbles = FLOAT_TYPEV4(vui_lo & 0xFu, (vui_lo >> 8) & 0xFu,
+                                                                          vui_hi & 0xFu, (vui_hi >> 8) & 0xFu);
+                                kvsh[sh_base + q] = d_sc * (nibbles - FLOAT_TYPE(8.0f));
                             }
                         }
-
-                        kvsh[row * kvsh_stride + col_vec] = K_Tf;
+                    } else {
+                        [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                            kvsh[sh_base + q] = FLOAT_TYPEV4(0);
+                        }
+                    }
+                } else
+#endif
+                {
+                    [[unroll]] for (uint32_t idx = 0; idx < Bc * k_chunk_cols; idx += gl_WorkGroupSize.x) {
+                        uint32_t col_vec = (idx + tid) % k_chunk_cols;
+                        uint32_t row = (idx + tid) / k_chunk_cols;
+                        if (idx + tid < Bc * k_chunk_cols) {
+                            FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
+                            uint32_t kcol;
+                            const bool kv_active = fa_kv_index(j * Bc + row, kcol);
+                            const uint32_t elem_col = d_base * 16u + col_vec * 4u;
+                            if (kv_active && elem_col < HSK) {
+#if !defined(BFLOAT16)
+                                if (USE_DECODE_K) {
+                                    uint coord = kcol * k_stride * BLOCK_SIZE_K + elem_col;
+                                    uint ib = coord / BLOCK_SIZE_K;
+                                    uint iqs = coord % BLOCK_SIZE_K;
+                                    K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                                } else
+#endif
+                                {
+                                    K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d_base * 4 + col_vec]);
+                                }
+                            }
+                            kvsh[row * kvsh_stride + col_vec] = K_Tf;
+                        }
                     }
                 }
                 barrier();
             }
 
-            if (stage_k) {
-                uint coord = (gl_SubgroupID * MatBc) * kvsh_stride;
-                coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
-            } else {
-                const uint coord = k_offset / 4 + (j * Bc + gl_SubgroupID * MatBc) * k_stride / 4 + d * 16 / 4;
-                coopMatLoad(KMat, data_kv4, coord, k_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
-            }
-            } else {
-                uint coord = (gl_SubgroupID * MatBc) * kvsh_stride + d * 16 / 4;
-                coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
-            }
+            [[unroll]] for (uint32_t dd = 0; dd < k_chunk_tiles; ++dd) {
+                const uint32_t d = d_base + dd;
+                if (d < d_tiles) {
+                    if (SHMEM_STAGING == 0) {
+                        if (stage_k) {
+                            const uint coord = (gl_SubgroupID * MatBc) * kvsh_stride + dd * (MatBr / 4);
+                            coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                        } else {
+                            const uint coord = k_offset / 4 + (j * Bc + gl_SubgroupID * MatBc) * k_stride / 4 + d * 4;
+                            coopMatLoad(KMat, data_kv4, coord, k_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
+                        }
+                    } else {
+                        const uint coord = (gl_SubgroupID * MatBc) * kvsh_stride + d * 4;
+                        coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    }
 
-            if (Q_IN_REGS) {
-                SfMat0 = coopMatMulAdd(KMat, Qreg[d * q_tiles], SfMat0);
-                if (q_tiles > 1) {
-                    SfMat1 = coopMatMulAdd(KMat, Qreg[d * q_tiles + 1], SfMat1);
-                }
-            } else {
-                coopMatLoad(QMat, Qf, d * 16 / 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
-                SfMat0 = coopMatMulAdd(KMat, QMat, SfMat0);
-                if (q_tiles > 1) {
-                    coopMatLoad(QMat, Qf, d * 16 / 4 + MatBr * qstride, qstride, gl_CooperativeMatrixLayoutColumnMajor);
-                    SfMat1 = coopMatMulAdd(KMat, QMat, SfMat1);
+                    if (Q_IN_REGS) {
+                        SfMat0 = coopMatMulAdd(KMat, Qreg[d * q_tiles], SfMat0);
+                        if (q_tiles > 1) {
+                            SfMat1 = coopMatMulAdd(KMat, Qreg[d * q_tiles + 1], SfMat1);
+                        }
+                    } else {
+                        coopMatLoad(QMat, Qf, d * 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
+                        SfMat0 = coopMatMulAdd(KMat, QMat, SfMat0);
+                        if (q_tiles > 1) {
+                            coopMatLoad(QMat, Qf, d * 4 + MatBr * qstride, qstride, gl_CooperativeMatrixLayoutColumnMajor);
+                            SfMat1 = coopMatMulAdd(KMat, QMat, SfMat1);
+                        }
+                    }
                 }
             }
         }
@@ -497,7 +568,7 @@ void main() {
             barrier();
         }
 
-        if (MASK_ENABLE && (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS)) {
+        if (MASK_ENABLE && ((mask_opt_bits != MASK_OPT_ALL_ZERO && !mask_all_zero) || USE_BIAS)) {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t c = (idx + tid) / (Br / 4);
                 uint32_t r = (idx + tid) % (Br / 4);
@@ -513,55 +584,57 @@ void main() {
             barrier();
         }
 
-        float eMf[rows_per_thread];
-        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            const uint r_vec  = tile_row(r) / 4;
-            const uint r_comp = tile_row(r) % 4;
-
-            float rowmaxf = NEG_FLT_MAX_OVER_2;
-            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-                if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
-                    continue;
-                }
-                rowmaxf = max(rowmaxf, float(sfsh[r_vec + (c * cols_per_iter + col_tid) * sfshstride][r_comp]));
-            }
-            rowmaxf += FATTN_KQ_MAX_OFFSET;
-            float Moldf = Mf[r];
-
-            // Compute max across the row
-            rowmaxf = subgroupMax(rowmaxf);
-
-            // M = max(rowmax, Mold)
-            // P = e^(S - M)
-            // eM = e^(Mold - M)
-            Mf[r] = max(rowmaxf, Moldf);
-            eMf[r] = exp(Moldf - Mf[r]);
-
-            Lf[r] = eMf[r]*Lf[r];
-        }
-
-        [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
-            const uint d_local = d0 / threads_per_rowgroup;
+        if (sg_rows_active) {
+            float eMf[rows_per_thread];
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
-            }
-        }
+                const uint r_vec  = tile_row(r) / 4;
+                const uint r_comp = tile_row(r) % 4;
 
-        // Calculate and store Pf in Psh
-        [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-            const uint col = c * cols_per_iter + col_tid;
-
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
-                const uint row = tile_row(r);
-                if (KV_bounds_check && j * Bc + col >= KV) {
-                    Psh[col * psh_stride + row / 4] = FLOAT_TYPEV4(0.0f);
-                } else {
-                    const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
-                    const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
-                    [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
-                        Lf[r + vec_idx] += Pf[vec_idx];
+                float rowmaxf = NEG_FLT_MAX_OVER_2;
+                [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                    if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+                        continue;
                     }
-                    Psh[col * psh_stride + row / 4] = Pf;
+                    rowmaxf = max(rowmaxf, float(sfsh[r_vec + (c * cols_per_iter + col_tid) * sfshstride][r_comp]));
+                }
+                rowmaxf += FATTN_KQ_MAX_OFFSET;
+                float Moldf = Mf[r];
+
+                // Compute max across the row
+                rowmaxf = subgroupMax(rowmaxf);
+
+                // M = max(rowmax, Mold)
+                // P = e^(S - M)
+                // eM = e^(Mold - M)
+                Mf[r] = max(rowmaxf, Moldf);
+                eMf[r] = exp(Moldf - Mf[r]);
+
+                Lf[r] = eMf[r]*Lf[r];
+            }
+
+            [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
+                const uint d_local = d0 / threads_per_rowgroup;
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    Of[r][d_local] = O_TYPE(eMf[r]) * Of[r][d_local];
+                }
+            }
+
+            // Calculate and store Pf in Psh
+            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                const uint col = c * cols_per_iter + col_tid;
+
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
+                    const uint row = tile_row(r);
+                    if (KV_bounds_check && j * Bc + col >= KV) {
+                        Psh[col * psh_stride + row / 4] = FLOAT_TYPEV4(0.0f);
+                    } else {
+                        const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
+                        const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
+                        [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                            Lf[r + vec_idx] += Pf[vec_idx];
+                        }
+                        Psh[col * psh_stride + row / 4] = Pf;
+                    }
                 }
             }
         }
@@ -596,14 +669,6 @@ void main() {
 
         const uint num_hsv_tiles = (HSV + MatBc * row_split - 1) / (MatBc * row_split); // round up
 
-        uint32_t v_rows_c[Bc * v_cols / WorkGroupSize];
-        bool v_act[v_rows_c.length()];
-        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
-            [[unroll]] for (uint32_t i = 0; i < v_rows_c.length(); ++i) {
-                v_act[i] = fa_kv_index(j * Bc + (i * WorkGroupSize + tid) / v_cols, v_rows_c[i]);
-            }
-        }
-
         // Each subgroup handles HSV/4 columns
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
             const uint hsv_offset = (hsv_tile * row_split + gl_SubgroupID) * 16;
@@ -618,45 +683,77 @@ void main() {
 
             // If SHMEM_STAGING is set, a Bc * HSV_pad size tile of V is loaded to shmem.
             // If not, V is loaded directly from global memory if aligned, otherwise
-            // staged through a Bc * MatBr size staging buffer.
-            // If V is a quant type, then it is always staged for dequantization.
-            if (SHMEM_STAGING == 0) {
-            // For quants we always preload via kvsh. For f16/bf16 we only preload when
-            // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
-            const bool stage_v = USE_DECODE_V || KV_bounds_check || GATHER_KV;
+            // staged through kvsh.
+            const bool stage_v = (SHMEM_STAGING == 0) && (USE_DECODE_V || KV_bounds_check || GATHER_KV);
             if (stage_v) {
-                [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
-                    const uint idx = i * gl_WorkGroupSize.x + tid;
-                    const uint row = idx / v_cols;
-                    const uint col = idx % v_cols;
-
-                    uint32_t v_row = v_rows_c[i];
-                    bool kv_active = v_act[i];
-                    if (!USE_KV_ROWS) {
-                        kv_active = fa_kv_index(j * Bc + row, v_row);
-                    }
-                    const uint v_col = hsv_tile * MatBc * row_split + col * 4;
-
-                    const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
-                    const uint ib = coord / BLOCK_SIZE_V;
-                    const uint iqs = coord % BLOCK_SIZE_V;
-
-                    if (kv_active && v_col < HSV) {
 #if !defined(BFLOAT16)
-                        if (USE_DECODE_V) {
-                            kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
-                        } else
-#endif
-                        {
-                            kvsh[row * vsh_stride + col] = data_vv4[(v_offset + v_row * v_stride + v_col) / 4];
+                if (WorkGroupSize == 256 && Bc == 64 && v_cols == 16 &&
+                    (FaTypeV == GGML_TYPE_Q8_0 || FaTypeV == GGML_TYPE_Q4_0)) {
+                    const uint32_t row = tid >> 2;
+                    const uint32_t hb = tid & 3u;
+                    const uint32_t elem_col = hsv_tile * MatBc * row_split + hb * 16u;
+                    const uint32_t sh_base = row * vsh_stride + hb * 4u;
+                    uint32_t v_row;
+                    const bool kv_active = fa_kv_index(j * Bc + row, v_row);
+                    if (kv_active && elem_col < HSV) {
+                        const uint32_t ib = v_offset + v_row * v_stride + (elem_col >> 5);
+                        if (FaTypeV == GGML_TYPE_Q8_0) {
+                            const FLOAT_TYPE d_sc = FLOAT_TYPE(v_packed_q8_0.data[ib].d);
+                            const uint32_t qs_base = (hb & 1u) * 8u;
+                            [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                                const i8vec2 v0 = unpack8(int32_t(v_packed_q8_0.data[ib].qs[qs_base + q * 2u     ])).xy;
+                                const i8vec2 v1 = unpack8(int32_t(v_packed_q8_0.data[ib].qs[qs_base + q * 2u + 1u])).xy;
+                                kvsh[sh_base + q] = d_sc * FLOAT_TYPEV4(v0.x, v0.y, v1.x, v1.y);
+                            }
+                        } else {
+                            const FLOAT_TYPE d_sc = FLOAT_TYPE(v_packed_q4_0.data[ib].d);
+                            const uint32_t shift = (hb & 1u) << 2;
+                            [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                                const uint32_t vui_lo = uint32_t(v_packed_q4_0.data[ib].qs[q * 2u     ]) >> shift;
+                                const uint32_t vui_hi = uint32_t(v_packed_q4_0.data[ib].qs[q * 2u + 1u]) >> shift;
+                                const FLOAT_TYPEV4 nibbles = FLOAT_TYPEV4(vui_lo & 0xFu, (vui_lo >> 8) & 0xFu,
+                                                                          vui_hi & 0xFu, (vui_hi >> 8) & 0xFu);
+                                kvsh[sh_base + q] = d_sc * (nibbles - FLOAT_TYPE(8.0f));
+                            }
                         }
                     } else {
-                        kvsh[row * vsh_stride + col] = FLOAT_TYPEV4(0.0f);
+                        [[unroll]] for (uint32_t q = 0; q < 4; ++q) {
+                            kvsh[sh_base + q] = FLOAT_TYPEV4(0.0f);
+                        }
+                    }
+                } else
+#endif
+                {
+                    [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
+                        const uint idx = i * gl_WorkGroupSize.x + tid;
+                        const uint row = idx / v_cols;
+                        const uint col = idx % v_cols;
+
+                        uint32_t v_row;
+                        const bool kv_active = fa_kv_index(j * Bc + row, v_row);
+                        const uint v_col = hsv_tile * MatBc * row_split + col * 4;
+
+                        if (kv_active && v_col < HSV) {
+#if !defined(BFLOAT16)
+                            if (USE_DECODE_V) {
+                                const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
+                                const uint ib = coord / BLOCK_SIZE_V;
+                                const uint iqs = coord % BLOCK_SIZE_V;
+                                kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                            } else
+#endif
+                            {
+                                kvsh[row * vsh_stride + col] = data_vv4[(v_offset + v_row * v_stride + v_col) / 4];
+                            }
+                        } else {
+                            kvsh[row * vsh_stride + col] = FLOAT_TYPEV4(0.0f);
+                        }
                     }
                 }
             }
+            if (stage_v || hsv_tile > 0) {
+                barrier();
             }
-            barrier();
 
             const uint o_offset = gl_SubgroupID * MatBr / 4;
 
@@ -669,7 +766,7 @@ void main() {
                         const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;
                         coopMatLoad(QMat, data_vv4, v_tile_offset, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
                     } else {
-                        const uint v_tile_offset = bc_chunk * MatBr * v_cols + gl_SubgroupID * (MatBc / 4);
+                        const uint v_tile_offset = bc_chunk * MatBc * vsh_stride + gl_SubgroupID * (MatBc / 4);
                         coopMatLoad(QMat, kvsh, v_tile_offset, vsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                     }
                     } else {
@@ -695,23 +792,21 @@ void main() {
 
             barrier();
 
-            const uint hsv_per_tile = row_split * MatBc;
-            const uint hsv_base = hsv_tile * hsv_per_tile;
-            const uint d_values_per_tile = hsv_per_tile / 4;
+            if (sg_rows_active) {
+                const uint hsv_per_tile = row_split * MatBc;
+                const uint hsv_base = hsv_tile * hsv_per_tile;
 
-            const uint d_start = hsv_tile * d_values_per_tile;
-            const uint d_end = min(d_start + d_values_per_tile, HSV / 4);
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    const uint row = tile_row(r);
 
-            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                const uint row = tile_row(r);
+                    [[unroll]] for (uint32_t d_local = 0; d_local < d_per_thread; ++d_local) {
+                        const uint d = d_local * threads_per_rowgroup + col_tid;
+                        const uint hsv_col = 4 * d;
 
-                [[unroll]] for (uint32_t d_local = 0; d_local < d_per_thread; ++d_local) {
-                    const uint d = d_local * threads_per_rowgroup + col_tid;
-                    const uint hsv_col = 4 * d;
-
-                    if (hsv_col >= hsv_base && hsv_col < hsv_base + hsv_per_tile && hsv_col < HSV) {
-                        const uint local_hsv = (hsv_col - hsv_base) / 4;
-                        Of[r][d_local] += pvsh_load(row * osh_stride + local_hsv);
+                        if (hsv_col >= hsv_base && hsv_col < hsv_base + hsv_per_tile && hsv_col < HSV) {
+                            const uint local_hsv = (hsv_col - hsv_base) / 4;
+                            Of[r][d_local] += pvsh_load(row * osh_stride + local_hsv);
+                        }
                     }
                 }
             }

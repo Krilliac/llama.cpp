@@ -130,6 +130,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tens
         return false;
     }
 
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        // On RDNA4, also enable quantized tile kernel for hs=64 gqa=8 (avoids 8x KV re-reads in vec kernel).
+        return (K->ne[0] == 64 && (ncols == 4 || ncols == 8)) || ((K->ne[0] == 128 || K->ne[0] == 256) && ncols >= 4 && ncols <= 32);
+    }
+
     // Head size 64 with 4 Q columns, head sizes 128 and 256 with 4 to 32 Q columns.
     return (K->ne[0] == 64 && ncols == 4) || ((K->ne[0] == 128 || K->ne[0] == 256) && ncols >= 4 && ncols <= 32);
 }

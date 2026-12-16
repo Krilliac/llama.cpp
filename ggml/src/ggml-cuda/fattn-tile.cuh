@@ -347,9 +347,25 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     return 0;
 }
 
+static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd_rdna4_impl(
+        const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols) {
+    // RDNA4 (gfx1200) tuned configs:
+    // - F16 DKQ=128 ncols=2 (Qwen3 gqa=2): nbatch_K=128 halves barriers (18->10) while keeping 6 blocks/CU (9.3 KB LDS).
+    // - Q4_0/Q8_0 DKQ=64 ncols=8: enables tile kernel instead of vec (8x fewer KV reads).
+    // - Other DKQ=128 ncols>=4 keep high-occupancy nbatch_K=64 (6-8 blocks/CU) from RDNA table.
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(F16,  F16,  128, 128,  2,  64, 6,  32, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q4_0, Q4_0,  64,  64,  8, 128, 5, 128,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(Q8_0, Q8_0,  64,  64,  8, 128, 5, 128,  64)
+
+    return ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols);
+}
+
 static __host__ uint32_t ggml_cuda_fattn_tile_get_config_impl(
         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols, const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+            return ggml_cuda_fattn_tile_get_config_amd_rdna4_impl(type_K, type_V, DKQ, DV, ncols);
+        }
         if (GGML_CUDA_CC_IS_RDNA(cc)) {
             return ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols);
         }
@@ -364,11 +380,13 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config_impl(
 static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config_impl(
         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols) {
 #ifdef GGML_USE_HIP
-#ifdef RDNA
+#ifdef RDNA4
+    return ggml_cuda_fattn_tile_get_config_amd_rdna4_impl(type_K, type_V, DKQ, DV, ncols);
+#elif defined(RDNA)
     return ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols);
 #else
     return ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols);
-#endif // RDNA
+#endif // RDNA4
 #else
 #ifdef FAST_FP16_AVAILABLE
     return ggml_cuda_fattn_tile_get_config_nvidia_fp16_impl(type_K, type_V, DKQ, DV, ncols);

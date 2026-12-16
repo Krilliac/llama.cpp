@@ -1048,6 +1048,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // On RDNA4, WMMA is also much faster than the scalar tile kernel for non-GQA (gqa_ratio == 1) / masked prefill:
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && Q->ne[0] <= 256 && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[0] != 192 &&
+            Q->ne[1] >= (Q->ne[0] <= 128 ? 16 : 32)) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
