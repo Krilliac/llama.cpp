@@ -12,6 +12,327 @@
 
 #include <cctype>
 #include <cstring>
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+struct hip_lt_gemm_key {
+    int a_type;
+    int b_type;
+    int d_type;
+    int compute_type;
+    int64_t m, n, k, lda, ldb, ldc;
+    bool operator==(const hip_lt_gemm_key & o) const {
+        return a_type == o.a_type && b_type == o.b_type && d_type == o.d_type &&
+               compute_type == o.compute_type &&
+               m == o.m && n == o.n && k == o.k &&
+               lda == o.lda && ldb == o.ldb && ldc == o.ldc;
+    }
+};
+
+struct hip_lt_gemm_key_hash {
+    size_t operator()(const hip_lt_gemm_key & k) const {
+        auto h = [](size_t seed, uint64_t v) {
+            seed ^= std::hash<uint64_t>{}(v) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+            return seed;
+        };
+        size_t s = 0;
+        s = h(s, (uint64_t) k.a_type);
+        s = h(s, (uint64_t) k.b_type);
+        s = h(s, (uint64_t) k.d_type);
+        s = h(s, (uint64_t) k.compute_type);
+        s = h(s, (uint64_t) k.m);
+        s = h(s, (uint64_t) k.n);
+        s = h(s, (uint64_t) k.k);
+        s = h(s, (uint64_t) k.lda);
+        s = h(s, (uint64_t) k.ldb);
+        s = h(s, (uint64_t) k.ldc);
+        return s;
+    }
+};
+
+struct hip_lt_gemm_plan {
+    bool valid = false;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t d_desc = nullptr;
+    cublasLtMatmulHeuristicResult_t heuristic{};
+};
+
+static void hip_lt_destroy_plan(hip_lt_gemm_plan & p) {
+    if (p.d_desc)  { cublasLtMatrixLayoutDestroy(p.d_desc); p.d_desc = nullptr; }
+    if (p.b_desc)  { cublasLtMatrixLayoutDestroy(p.b_desc); p.b_desc = nullptr; }
+    if (p.a_desc)  { cublasLtMatrixLayoutDestroy(p.a_desc); p.a_desc = nullptr; }
+    if (p.op_desc) { cublasLtMatmulDescDestroy(p.op_desc);  p.op_desc = nullptr; }
+    p.valid = false;
+}
+
+struct hip_lt_device_cache {
+    static constexpr size_t MAX_ENTRIES = 128;
+    std::mutex mtx;
+    std::unordered_map<hip_lt_gemm_key, hip_lt_gemm_plan, hip_lt_gemm_key_hash> map;
+    std::vector<hip_lt_gemm_key> order;
+    size_t evict_cursor = 0;
+    ~hip_lt_device_cache() {
+        for (auto & kv : map) {
+            if (kv.second.valid) {
+                hip_lt_destroy_plan(kv.second);
+            }
+        }
+    }
+};
+
+static hip_lt_device_cache & hip_lt_get_cache(int device) {
+    static hip_lt_device_cache caches[GGML_CUDA_MAX_DEVICES];
+    return caches[device];
+}
+
+static hipDataType ggml_hip_lt_dtype(const ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_F16:  return HIP_R_16F;
+        case GGML_TYPE_BF16: return HIP_R_16BF;
+        case GGML_TYPE_F32:  return HIP_R_32F;
+        default:             return HIP_R_32F;
+    }
+}
+
+static bool ggml_hip_try_lt_gemm_rdna4(
+        ggml_backend_cuda_context & ctx,
+        cublasHandle_t cublas_h,
+        const void * src0_ptr, const void * src1_ptr, void * dst_ptr,
+        int64_t m, int64_t n, int64_t k,
+        int64_t lda, int64_t ldb, int64_t ldc,
+        ggml_type ab_ggml_type, ggml_type d_ggml_type,
+        cudaDataType_t cu_data_type_a, cudaDataType_t cu_data_type_b, cudaDataType_t cu_data_type_d,
+        cublasComputeType_t compute_type, const void * alpha, const void * beta,
+        cudaStream_t stream) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return false;
+    }
+    const int64_t total_ops = m * n * k;
+    if (total_ops < 128LL * 1024 * 1024) {
+        return false;
+    }
+    static const bool enabled = (getenv("GGML_HIP_GEMM_NO_LT") == nullptr);
+    if (!enabled) {
+        return false;
+    }
+
+    const hipDataType a_type = ggml_hip_lt_dtype(ab_ggml_type);
+    const hipDataType b_type = a_type;
+    const hipDataType d_type = ggml_hip_lt_dtype(d_ggml_type);
+    const hipDataType scale_type = (compute_type == CUBLAS_COMPUTE_16F) ? HIP_R_16F : HIP_R_32F;
+    const hip_lt_gemm_key key{ (int) a_type, (int) b_type, (int) d_type, (int) compute_type, m, n, k, lda, ldb, ldc };
+
+    hip_lt_device_cache & cache = hip_lt_get_cache(ctx.device);
+    std::lock_guard<std::mutex> lock(cache.mtx);
+
+    auto it = cache.map.find(key);
+    if (it == cache.map.end()) {
+        hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &cap_status) != hipSuccess ||
+            cap_status != hipStreamCaptureStatusNone) {
+            return false;
+        }
+        if (cache.map.size() >= hip_lt_device_cache::MAX_ENTRIES) {
+            const hip_lt_gemm_key & ev = cache.order[cache.evict_cursor];
+            auto ev_it = cache.map.find(ev);
+            if (ev_it != cache.map.end()) {
+                if (ev_it->second.valid) {
+                    hip_lt_destroy_plan(ev_it->second);
+                }
+                cache.map.erase(ev_it);
+            }
+            cache.order[cache.evict_cursor] = key;
+            cache.evict_cursor = (cache.evict_cursor + 1) % hip_lt_device_cache::MAX_ENTRIES;
+        } else {
+            cache.order.push_back(key);
+        }
+
+        hip_lt_gemm_plan plan;
+        const cublasOperation_t trans_a = CUBLAS_OP_T;
+        const cublasOperation_t trans_b = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&plan.op_desc, compute_type, scale_type) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.a_desc, a_type, k, m, lda) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.b_desc, b_type, k, n, ldb) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.d_desc, d_type, m, n, ldc) != CUBLAS_STATUS_SUCCESS) {
+            hip_lt_destroy_plan(plan);
+            cache.map.emplace(key, plan);
+            return false;
+        }
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        const size_t max_ws_bytes = 32 * 1024 * 1024;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws_bytes, sizeof(max_ws_bytes)));
+
+        constexpr int MAX_HEURISTICS = 48;
+        cublasLtMatmulHeuristicResult_t heuristics[MAX_HEURISTICS];
+        int returned = 0;
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+            ctx.cublaslt_handle(), plan.op_desc, plan.a_desc, plan.b_desc, plan.d_desc, plan.d_desc,
+            pref, MAX_HEURISTICS, heuristics, &returned);
+        CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+
+        int n_valid = 0;
+        cublasLtMatmulHeuristicResult_t valid_h[MAX_HEURISTICS];
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            for (int hi = 0; hi < returned && hi < MAX_HEURISTICS; ++hi) {
+                if (heuristics[hi].state == CUBLAS_STATUS_SUCCESS && heuristics[hi].workspaceSize <= max_ws_bytes) {
+                    valid_h[n_valid++] = heuristics[hi];
+                }
+            }
+        }
+
+        if (n_valid == 0) {
+            hip_lt_destroy_plan(plan);
+            cache.map.emplace(key, plan);
+            return false;
+        }
+
+        plan.heuristic = valid_h[0];
+        plan.valid = true;
+
+        static const bool tune_enabled = (getenv("GGML_HIP_GEMM_NO_TUNE") == nullptr);
+        static const bool tune_debug   = (getenv("GGML_HIP_GEMM_TUNE_DEBUG") != nullptr);
+        if (tune_enabled) {
+            size_t max_ws = 0;
+            for (int ci = 0; ci < n_valid; ++ci) {
+                max_ws = std::max(max_ws, valid_h[ci].workspaceSize);
+            }
+            ggml_cuda_pool_alloc<uint8_t> tune_ws(ctx.pool());
+            void * tune_ws_ptr = max_ws > 0 ? tune_ws.alloc(max_ws) : nullptr;
+
+            hipEvent_t ev_start = nullptr;
+            hipEvent_t ev_stop  = nullptr;
+            CUDA_CHECK(hipEventCreate(&ev_start));
+            CUDA_CHECK(hipEventCreate(&ev_stop));
+
+            const int n_timed = total_ops >= 20000000000LL ? 2 : 4;
+
+            // Benchmark rocBLAS baseline first so hipBLASLt is only selected when genuinely faster (>2% margin).
+            float rocblas_ms = 1e30f;
+            if (cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    m, n, k, alpha, src0_ptr, cu_data_type_a, lda, src1_ptr, cu_data_type_b, ldb,
+                    beta, dst_ptr, cu_data_type_d, ldc, compute_type, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                CUDA_CHECK(hipEventRecord(ev_start, stream));
+                bool rok = true;
+                for (int rep = 0; rep < n_timed; ++rep) {
+                    if (cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                            m, n, k, alpha, src0_ptr, cu_data_type_a, lda, src1_ptr, cu_data_type_b, ldb,
+                            beta, dst_ptr, cu_data_type_d, ldc, compute_type, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        rok = false;
+                        break;
+                    }
+                }
+                if (rok) {
+                    CUDA_CHECK(hipEventRecord(ev_stop, stream));
+                    CUDA_CHECK(hipEventSynchronize(ev_stop));
+                    float rms = 0.0f;
+                    CUDA_CHECK(hipEventElapsedTime(&rms, ev_start, ev_stop));
+                    if (rms > 0.0f) {
+                        rocblas_ms = rms / (float) n_timed;
+                    }
+                }
+            }
+
+            float best_ms  = 1e30f;
+            float algo0_ms = -1.0f;
+            int best_idx   = -1;
+
+            for (int ci = 0; ci < n_valid; ++ci) {
+                void * ci_ws = valid_h[ci].workspaceSize > 0 ? tune_ws_ptr : nullptr;
+                if (cublasLtMatmul(
+                        ctx.cublaslt_handle(), plan.op_desc, alpha,
+                        src0_ptr, plan.a_desc, src1_ptr, plan.b_desc,
+                        beta, dst_ptr, plan.d_desc, dst_ptr, plan.d_desc,
+                        &valid_h[ci].algo, ci_ws, valid_h[ci].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                }
+                CUDA_CHECK(hipEventRecord(ev_start, stream));
+                bool ok = true;
+                for (int rep = 0; rep < n_timed; ++rep) {
+                    if (cublasLtMatmul(
+                            ctx.cublaslt_handle(), plan.op_desc, alpha,
+                            src0_ptr, plan.a_desc, src1_ptr, plan.b_desc,
+                            beta, dst_ptr, plan.d_desc, dst_ptr, plan.d_desc,
+                            &valid_h[ci].algo, ci_ws, valid_h[ci].workspaceSize, stream) != CUBLAS_STATUS_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    continue;
+                }
+                CUDA_CHECK(hipEventRecord(ev_stop, stream));
+                CUDA_CHECK(hipEventSynchronize(ev_stop));
+                float ms = 0.0f;
+                CUDA_CHECK(hipEventElapsedTime(&ms, ev_start, ev_stop));
+                ms /= (float) n_timed;
+                if (ci == 0) {
+                    algo0_ms = ms;
+                }
+                if (ms > 0.0f && ms < best_ms) {
+                    best_ms = ms;
+                    best_idx = ci;
+                    plan.heuristic = valid_h[ci];
+                }
+            }
+
+            const bool pick_lt = (best_idx >= 0) && (best_ms < rocblas_ms * 0.98f);
+            if (!pick_lt) {
+                hip_lt_destroy_plan(plan);
+            }
+
+            if (tune_debug) {
+                const float chosen_ms = pick_lt ? best_ms : rocblas_ms;
+                const double tf = chosen_ms > 0.0f ? (2.0 * (double) m * (double) n * (double) k) / ((double) chosen_ms * 1e9) : 0.0;
+                fprintf(stderr, "[hip-lt-tune] a=%d d=%d m=%lld n=%lld k=%lld n_valid=%d rocblas=%.3fms algo0=%.3fms best=%d(ws=%zu) %.3fms -> %s (%.2f TF)\n",
+                    (int) a_type, (int) d_type, (long long) m, (long long) n, (long long) k,
+                    n_valid, rocblas_ms, algo0_ms, best_idx, pick_lt ? plan.heuristic.workspaceSize : 0,
+                    best_ms, pick_lt ? "hipBLASLt" : "rocBLAS", tf);
+            }
+
+            CUDA_CHECK(hipEventDestroy(ev_start));
+            CUDA_CHECK(hipEventDestroy(ev_stop));
+        }
+
+        it = cache.map.emplace(key, plan).first;
+    }
+
+    const hip_lt_gemm_plan & plan = it->second;
+    if (!plan.valid) {
+        return false;
+    }
+
+    if (plan.heuristic.workspaceSize > 0) {
+        ggml_cuda_pool_alloc<uint8_t> ws_alloc(ctx.pool(), plan.heuristic.workspaceSize);
+        const cublasStatus_t run_st = cublasLtMatmul(
+            ctx.cublaslt_handle(), plan.op_desc, alpha,
+            src0_ptr, plan.a_desc, src1_ptr, plan.b_desc,
+            beta, dst_ptr, plan.d_desc, dst_ptr, plan.d_desc,
+            &plan.heuristic.algo, ws_alloc.get(), plan.heuristic.workspaceSize, stream);
+        return run_st == CUBLAS_STATUS_SUCCESS;
+    }
+    const cublasStatus_t run_st = cublasLtMatmul(
+        ctx.cublaslt_handle(), plan.op_desc, alpha,
+        src0_ptr, plan.a_desc, src1_ptr, plan.b_desc,
+        beta, dst_ptr, plan.d_desc, dst_ptr, plan.d_desc,
+        &plan.heuristic.algo, nullptr, 0, stream);
+    return run_st == CUBLAS_STATUS_SUCCESS;
+}
+} // namespace
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -236,6 +557,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
+        if constexpr (compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16) {
+            if (ggml_hip_try_lt_gemm_rdna4(
+                    ctx, cublas_h, src0_ptr, src1_ptr, dst_ptr,
+                    ne01, ne11, ne10, s01, s11, ldc,
+                    compute_type, dst->type,
+                    cu_data_type_a, cu_data_type_b, cu_data_type,
+                    cu_compute_type, alpha, beta, main_stream)) {
+                return scale_alpha;
+            }
+        }
+#endif // defined(GGML_USE_HIP) && defined(GGML_HIP_HIPBLASLT)
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,

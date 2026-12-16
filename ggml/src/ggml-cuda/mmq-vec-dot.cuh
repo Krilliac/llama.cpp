@@ -699,13 +699,88 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+    // First 3/4 of k01: sB is precomputed in y_ds[1 + k01/QI8_1], no Cm MMA needed.
+    // Keep the k01 loop rolled so LLVM does not blow VGPRs across all 8 iterations (prevents 260-VGPR spills at J=80).
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K * 3/4; k01 += QI8_1) {
+        const int k0 = k00 + k01;
+
+        tile_A A0[ntx];
+        tile_A A1[ntx];
+        half2 dm0_h[ntx][tile_C::ne];
+        half2 dm1_h[ntx][tile_C::ne];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            load_ldmatrix(A0[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 0, sram_stride);
+            load_ldmatrix(A1[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 4, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                dm0_h[n][l] = x_dm[i*sram_stride + k0/4 + 0];
+                dm1_h[n][l] = x_dm[i*sram_stride + k0/4 + 1];
+            }
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#if defined(RDNA4)
+            if (J >= 96 && j0 == (J / 2)) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#endif
+            tile_B B0;
+            tile_B B1;
+            load_ldmatrix(B0, y_qs + j0*MMQ_TILE_Y_K + k01 + 0, MMQ_TILE_Y_K);
+            load_ldmatrix(B1, y_qs + j0*MMQ_TILE_Y_K + k01 + 4, MMQ_TILE_Y_K);
+
+            const int j = j0 + tile_C::get_j(0);
+            const float2 dB2 = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
+            const float  dB  = (k01 < MMQ_TILE_NE_K/2) ? dB2.x : dB2.y;
+            const float2 sB  = __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]);
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C Cd0;
+                tile_C Cd1;
+                mma(Cd0, A0[n], B0);
+                mma(Cd1, A1[n], B1);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const float2 dm0 = __half22float2(dm0_h[n][l]);
+                    const float2 dm1 = __half22float2(dm1_h[n][l]);
+                    const float tmp = fmaf((float) Cd1.x[l], dm1.x, (float) Cd0.x[l] * dm0.x);
+                    float acc = sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                    acc = fmaf(tmp, dB, acc);
+                    acc = fmaf(-dm0.y, sB.x, acc);
+                    acc = fmaf(-dm1.y, sB.y, acc);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] = acc;
+                }
+            }
+        }
+    }
+
+    // Final quarter (k01 = 24, 28): keep rolled by 4 so Cm + Cd never spill VGPRs at J=80.
+    tile_A A1_ones;
+#pragma unroll
+    for (int l = 0; l < tile_A::ne; ++l) {
+        A1_ones.x[l] = 0x01010101;
+    }
+
+#pragma unroll 1
+    for (int k01 = MMQ_TILE_NE_K * 3/4; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        half2 dm_h[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                dm_h[n][l] = x_dm[i*sram_stride + k0/4];
+            }
         }
 
 #pragma unroll
@@ -714,20 +789,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float dB = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
-            const float sB = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
-                                              : (((k01/4)%2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
-                                                             : __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
+            const float dB = __high2float(y_ds[j*MMQ_TILE_Y_K]);
 
             tile_C Cm;
-            if (k01 >= MMQ_TILE_NE_K * 3/4) {
-                tile_A A1;
-#pragma unroll
-                for (int l = 0; l < tile_A::ne; ++l) {
-                    A1.x[l] = 0x01010101;
-                }
-                mma(Cm, A1, B);
-            }
+            mma(Cm, A1_ones, B);
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -736,14 +801,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const float2 dm = __half22float2(x_dm[i*sram_stride + k0/4]);
-                    float tmp = Cd.x[l]*dm.x;
-                    if (k01 >= MMQ_TILE_NE_K * 3/4) {
-                        tmp -= Cm.x[l]*dm.y;
-                    }
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp*dB;
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] -= dm.y*sB;
+                    const float2 dm = __half22float2(dm_h[n][l]);
+                    const float tmp = fmaf((float) Cd.x[l], dm.x, -(float) Cm.x[l] * dm.y);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] = fmaf(tmp, dB, sum[(j0/tile_C::J + n)*tile_C::ne + l]);
                 }
             }
         }
@@ -1035,33 +1095,66 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+    // Hoist per-row super-block scale dA and packed 8x int8 scales once before the k01 loop.
+    // Stepping k01 by QI8_1 (8) shares dB across each 16+16 pair, eliminates all quarter-rate 32-bit integer multiplies
+    // (C * sc), and removes all inner-loop LDS reloads of x_df and x_sc.
+    float dA[ntx][tile_C::ne];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+            dA[n][l] = x_df[i*sram_stride];
+        }
+    }
+
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
         const int k0 = k00 + k01;
 
-        tile_A A[ntx];
+        tile_A A0[ntx];
+        tile_A A1[ntx];
+        float dA0[ntx][tile_C::ne];
+        float dA1[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
-            load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+            load_ldmatrix(A0[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 0, sram_stride);
+            load_ldmatrix(A1[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 4, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
+                dA0[n][l] = dA[n][l] * (float) sc[k01/4 + 0];
+                dA1[n][l] = dA[n][l] * (float) sc[k01/4 + 1];
+            }
         }
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+#if defined(RDNA4)
+            if (J >= 96 && j0 == (J / 2)) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#endif
+            tile_B B0;
+            tile_B B1;
+            load_ldmatrix(B0, y_qs + j0*MMQ_TILE_Y_K + k01 + 0, MMQ_TILE_Y_K);
+            load_ldmatrix(B1, y_qs + j0*MMQ_TILE_Y_K + k01 + 4, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
             const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n], B);
+                tile_C C0;
+                tile_C C1;
+                mma(C0, A0[n], B0);
+                mma(C1, A1[n], B1);
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    const float tmp = fmaf((float) C1.x[l], dA1[n][l], (float) C0.x[l] * dA0[n][l]);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] = fmaf(tmp, dB, sum[(j0/tile_C::J + n)*tile_C::ne + l]);
                 }
             }
         }
