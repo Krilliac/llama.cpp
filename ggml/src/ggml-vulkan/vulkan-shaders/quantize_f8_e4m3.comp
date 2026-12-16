@@ -104,9 +104,10 @@ void main() {
     if (tid == 0) {
         data_scale[(out_start + dst_stride) / 4 - 1] = vec4(scale, 0.0, 0.0, 0.0);
     }
+    const float inv_scale = 1.0 / scale;
     for (uint i = tid; i < padded_cols; i += 128) {
         fe4m3vec4 q;
-        saturatedConvertEXT(q, 4 * i < p.K ? load_values(start, 4 * i) / scale : vec4(0.0));
+        saturatedConvertEXT(q, 4 * i < p.K ? load_values(start, 4 * i) * inv_scale : vec4(0.0));
         data_d[out_start + i] = q;
     }
 }
