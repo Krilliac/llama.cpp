@@ -1604,4 +1604,20 @@ namespace ggml_cuda_mma {
         NO_DEVICE_CODE;
 #endif // AMD_WMMA_AVAILABLE
     }
+
+    template <data_layout dl_d, data_layout dl_ab>
+    static __device__ __forceinline__ void mma_fp8_e4m3(
+            tile<16, 16, float, dl_d> & D, const tile<16, 4, int, dl_ab> & A, const tile<16, 4, int, dl_ab> & B) {
+#if defined(AMD_WMMA_128B_AVAILABLE) && defined(RDNA4)
+        using floatx8_t = __attribute__((ext_vector_type(8))) float;
+        using int32x2_t = __attribute__((ext_vector_type(2))) int;
+        floatx8_t & acc = reinterpret_cast<floatx8_t &>(D.x[0]);
+        const int32x2_t & a_vec = reinterpret_cast<const int32x2_t &>(A.x[0]);
+        const int32x2_t & b_vec = reinterpret_cast<const int32x2_t &>(B.x[0]);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a_vec, b_vec, acc);
+#else
+        GGML_UNUSED_VARS(D, A, B);
+        NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_128B_AVAILABLE) && defined(RDNA4)
+    }
 }
