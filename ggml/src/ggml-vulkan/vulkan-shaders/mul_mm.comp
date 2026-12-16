@@ -224,6 +224,9 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 
 #include "mul_mm_id_funcs.glsl"
+#if !defined(MUL_MAT_ID) && defined(COOPMAT)
+#include "mul_mm_schedule.glsl"
+#endif
 #include "mul_mm_funcs.glsl"
 
 #ifdef MULMAT_QUANT
@@ -330,10 +333,23 @@ void main() {
         ic = outer_tile - batch_idx * blocks_n;
     } else {
         const uint blocks_m = (p.M + BM - 1) / BM;
-        ic = gl_WorkGroupID.y;
         batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
-        ir = group_idx % blocks_m;
         ik = group_idx / blocks_m;
+#ifdef COOPMAT
+        const uint blocks_n = (p.N + BN - 1) / BN;
+        if (blocks_n > 1u) {
+            const uint a_panel_bytes = BM * min(p.K, 12u * 1024u * 1024u / BM);
+            const uvec2 tile = remap_matmul_tile(blocks_m, blocks_n, a_panel_bytes, 12u * 1024u * 1024u);
+            ir = tile.x;
+            ic = tile.y;
+        } else {
+            ir = group_idx % blocks_m;
+            ic = gl_WorkGroupID.y;
+        }
+#else
+        ic = gl_WorkGroupID.y;
+        ir = group_idx % blocks_m;
+#endif
     }
 
     const uint i13 = fastdiv(batch_idx, p.ne12_mp, fastdiv_L(p.div_Ls1, 0));
@@ -378,7 +394,7 @@ void main() {
 #endif
 
 #ifdef COOPMAT
-    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
+    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
     coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
 
@@ -429,13 +445,12 @@ void main() {
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
-                // Load from shared into cache
-                coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
-
-                [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-                    coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-
-                    sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+                coopMatLoad(cache_a[cm_row], buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
             }
         }
