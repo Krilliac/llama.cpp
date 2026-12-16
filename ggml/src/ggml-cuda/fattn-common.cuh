@@ -354,19 +354,45 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_
     const int     iqs   =  i0          % (QK4_0/2);
     const int     shift = (i0 % QK4_0) / (QK4_0/2);
 
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
+    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+#if defined(RDNA4) && defined(FP16_AVAILABLE)
+    if constexpr (std::is_same_v<T, half>) {
+        uint32_t q[ne == 8 ? 2 : 1];
+        ggml_cuda_memcpy_1<ne, 2>(q, x[ib].qs + iqs);
+        const half2 d = __half2half2(x[ib].d);
+        const half2 bias = make_half2(-1032.0f, -1032.0f);
+#pragma unroll
+        for (int w = 0; w < (ne == 8 ? 2 : 1); ++w) {
+            const uint32_t u = (q[w] >> (4*shift)) & 0x0F0F0F0Fu;
+            const uint32_t lo_bits = ggml_hip_perm(0x64646464u, u, 0x05010400u);
+            half2 lo;
+            memcpy(&lo, &lo_bits, sizeof(lo));
+            ((half2 *) dst)[2*w + 0] = d * (lo + bias);
+            if constexpr (ne >= 4) {
+                const uint32_t hi_bits = ggml_hip_perm(0x64646464u, u, 0x05030402u);
+                half2 hi;
+                memcpy(&hi, &hi_bits, sizeof(hi));
+                ((half2 *) dst)[2*w + 1] = d * (hi + bias);
+            }
+        }
+        return;
+    }
+#endif // defined(RDNA4) && defined(FP16_AVAILABLE)
+    int q[ne == 8 ? 2 : 1];
+    ggml_cuda_memcpy_1<ne, 2>(q, x[ib].qs + iqs);
 #if defined(GGML_USE_HIP)
     // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
     // increases VGPR pressure substantially in some FlashAttention vector kernels.
     __builtin_amdgcn_sched_group_barrier(0x20, 1, 0);
 #endif // defined(GGML_USE_HIP)
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-    q = __vsub4(q, 0x08080808);
+#pragma unroll
+    for (int w = 0; w < (ne == 8 ? 2 : 1); ++w) {
+        q[w] >>= 4*shift;
+        q[w] &= 0x0F0F0F0F;
+        q[w] = __vsub4(q[w], 0x08080808);
+    }
 
-    const int8_t * q8 = (const int8_t *) &q;
+    const int8_t * q8 = (const int8_t *) q;
 
     if constexpr (std::is_same_v<T, half>) {
 #ifdef FP16_AVAILABLE
@@ -399,6 +425,26 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     const int     iqs = i0 % QK8_0;
 
     static_assert(ne % 2 == 0, "bad ne");
+#if defined(RDNA4) && defined(FP16_AVAILABLE)
+    if constexpr (std::is_same_v<T, half> && (ne % 4 == 0)) {
+        uint32_t qs_u32[ne/4];
+        ggml_cuda_memcpy_1<ne, 2>(qs_u32, x[ib].qs + iqs);
+        const half2 d = __half2half2(x[ib].d);
+        const half2 bias = make_half2(-1152.0f, -1152.0f);
+#pragma unroll
+        for (int w = 0; w < ne/4; ++w) {
+            const uint32_t u = qs_u32[w] ^ 0x80808080u;
+            const uint32_t lo_bits = ggml_hip_perm(0x64646464u, u, 0x05010400u);
+            const uint32_t hi_bits = ggml_hip_perm(0x64646464u, u, 0x05030402u);
+            half2 lo, hi;
+            memcpy(&lo, &lo_bits, sizeof(lo));
+            memcpy(&hi, &hi_bits, sizeof(hi));
+            ((half2 *) dst)[2*w + 0] = d * (lo + bias);
+            ((half2 *) dst)[2*w + 1] = d * (hi + bias);
+        }
+        return;
+    }
+#endif // defined(RDNA4) && defined(FP16_AVAILABLE)
     int8_t qs[ne];
     ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
@@ -495,7 +541,7 @@ struct flash_attn_load_tile_dequant {
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 8, dequantize_V_q4_0<half, 8>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
@@ -917,7 +963,7 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= (GGML_CUDA_CC_IS_RDNA4(cc) ? 256 : 1024) || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -955,17 +1001,20 @@ void launch_fattn(
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [prefer_whole_tiles, scan_mask, nsm](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
             if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
                 return false;
             }
+            if (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst >= 2*nsm && (scan_mask || tiles_efficiency_percent >= 65)) {
+                return false;
+            }
             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                 return true;
             }
-            if (amd_wmma_available(cc) && DKQ == 64) {
+            if (amd_wmma_available(cc) && !GGML_CUDA_CC_IS_RDNA4(cc) && DKQ == 64) {
                 return true; // TODO better configuration
             }
             return tiles_efficiency_percent < 75;
