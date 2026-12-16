@@ -536,17 +536,29 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 #endif // !defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP)
-struct alignas(16) mmvf_half8 {
-    half2 v[4];
+template <typename T>
+struct alignas(16) mmvf_vec8 {
+    using T2 = std::conditional_t<std::is_same_v<T, half>, half2, nv_bfloat162>;
+    T2 v[4];
 };
-static_assert(sizeof(mmvf_half8) == 16, "mmvf_half8 must be 16 bytes");
+static_assert(sizeof(mmvf_vec8<half>) == 16, "mmvf_vec8<half> must be 16 bytes");
+static_assert(sizeof(mmvf_vec8<nv_bfloat16>) == 16, "mmvf_vec8<nv_bfloat16> must be 16 bytes");
 
-// RDNA 4 Wave32 F16 matvec: 4 independent warps/block, zero LDS, zero __syncthreads(),
-// 128-bit vectorized loads (8 halfs + 2x float4 per lane), readfirstlane SGPR row bases,
+template <typename T>
+static __device__ __forceinline__ float2 mmvf_unpack2(const typename mmvf_vec8<T>::T2 v) {
+    if constexpr (std::is_same_v<T, half>) {
+        return __half22float2(v);
+    } else {
+        return ggml_cuda_cast<float2>(v);
+    }
+}
+
+// RDNA 4 Wave32 F16/BF16 matvec: 4 independent warps/block, zero LDS, zero __syncthreads(),
+// 128-bit vectorized loads (8 halfs/bf16s + 2x float4 per lane), readfirstlane SGPR row bases,
 // and compile-time gate specialization (<=30 VGPRs for 100% wave occupancy on RDNA 4).
-template <typename type_acc, bool has_fusion, bool has_gate, int rows_per_warp, int nwarps_block = 4>
+template <typename T, typename type_acc, bool has_fusion, bool has_gate, int rows_per_warp, int nwarps_block = 4>
 static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
-        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        const T * __restrict__ x_ptr, const float * __restrict__ y_ptr,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
         const int ncols, const int nrows, const int64_t stride_row) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -573,7 +585,7 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
     bool use_gate_bias = false;
     ggml_glu_op glu_op = ggml_glu_op::GGML_GLU_OP_SWIGLU;
     float glu_limit    = 0.0f;
-    const half  * __restrict__ gate_x    = nullptr;
+    const T     * __restrict__ gate_x    = nullptr;
     const float * __restrict__ x_bias    = nullptr;
     const float * __restrict__ gate_bias = nullptr;
 
@@ -583,7 +595,7 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
         glu_op        = fusion.glu_op;
         glu_limit     = fusion.glu_limit;
         if constexpr (has_gate) {
-            gate_x = static_cast<const half *>(fusion.gate);
+            gate_x = static_cast<const T *>(fusion.gate);
         }
         if (use_bias) {
             x_bias = static_cast<const float *>(fusion.x_bias);
@@ -593,20 +605,20 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
         }
     }
 
-    const mmvf_half8 * x8_rows[rows_per_warp];
-    [[maybe_unused]] const mmvf_half8 * gate8_rows[rows_per_warp];
+    const mmvf_vec8<T> * x8_rows[rows_per_warp];
+    [[maybe_unused]] const mmvf_vec8<T> * gate8_rows[rows_per_warp];
 #pragma unroll
     for (int r = 0; r < rows_per_warp; ++r) {
-        x8_rows[r] = reinterpret_cast<const mmvf_half8 *>(x_ptr + int64_t(row0 + r) * stride_row);
+        x8_rows[r] = reinterpret_cast<const mmvf_vec8<T> *>(x_ptr + int64_t(row0 + r) * stride_row);
         if constexpr (has_gate) {
-            gate8_rows[r] = reinterpret_cast<const mmvf_half8 *>(gate_x + int64_t(row0 + r) * stride_row);
+            gate8_rows[r] = reinterpret_cast<const mmvf_vec8<T> *>(gate_x + int64_t(row0 + r) * stride_row);
         }
     }
 
     float sumf[rows_per_warp];
     [[maybe_unused]] float sumf_gate[rows_per_warp];
 
-    if constexpr (std::is_same_v<type_acc, float>) {
+    if constexpr (std::is_same_v<type_acc, float> || !std::is_same_v<T, half>) {
         float sumf0[rows_per_warp];
         float sumf1[rows_per_warp];
         [[maybe_unused]] float sumf_gate0[rows_per_warp];
@@ -626,11 +638,11 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
             const float4 yv1 = y4[2 * col8 + 1];
 #pragma unroll
             for (int r = 0; r < rows_per_warp; ++r) {
-                const mmvf_half8 xh = x8_rows[r][col8];
-                const float2 xf0 = __half22float2(xh.v[0]);
-                const float2 xf1 = __half22float2(xh.v[1]);
-                const float2 xf2 = __half22float2(xh.v[2]);
-                const float2 xf3 = __half22float2(xh.v[3]);
+                const mmvf_vec8<T> xh = x8_rows[r][col8];
+                const float2 xf0 = mmvf_unpack2<T>(xh.v[0]);
+                const float2 xf1 = mmvf_unpack2<T>(xh.v[1]);
+                const float2 xf2 = mmvf_unpack2<T>(xh.v[2]);
+                const float2 xf3 = mmvf_unpack2<T>(xh.v[3]);
                 ggml_cuda_mad(sumf0[r], xf0.x, yv0.x);
                 ggml_cuda_mad(sumf1[r], xf0.y, yv0.y);
                 ggml_cuda_mad(sumf0[r], xf1.x, yv0.z);
@@ -641,11 +653,11 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
                 ggml_cuda_mad(sumf1[r], xf3.y, yv1.w);
 
                 if constexpr (has_gate) {
-                    const mmvf_half8 gh = gate8_rows[r][col8];
-                    const float2 gf0 = __half22float2(gh.v[0]);
-                    const float2 gf1 = __half22float2(gh.v[1]);
-                    const float2 gf2 = __half22float2(gh.v[2]);
-                    const float2 gf3 = __half22float2(gh.v[3]);
+                    const mmvf_vec8<T> gh = gate8_rows[r][col8];
+                    const float2 gf0 = mmvf_unpack2<T>(gh.v[0]);
+                    const float2 gf1 = mmvf_unpack2<T>(gh.v[1]);
+                    const float2 gf2 = mmvf_unpack2<T>(gh.v[2]);
+                    const float2 gf3 = mmvf_unpack2<T>(gh.v[3]);
                     ggml_cuda_mad(sumf_gate0[r], gf0.x, yv0.x);
                     ggml_cuda_mad(sumf_gate1[r], gf0.y, yv0.y);
                     ggml_cuda_mad(sumf_gate0[r], gf1.x, yv0.z);
@@ -693,14 +705,14 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
             const half2 yh3 = make_half2(yv1.z, yv1.w);
 #pragma unroll
             for (int r = 0; r < rows_per_warp; ++r) {
-                const mmvf_half8 xh = x8_rows[r][col8];
+                const mmvf_vec8<half> xh = x8_rows[r][col8];
                 sumh0[r] += xh.v[0] * yh0;
                 sumh1[r] += xh.v[1] * yh1;
                 sumh0[r] += xh.v[2] * yh2;
                 sumh1[r] += xh.v[3] * yh3;
 
                 if constexpr (has_gate) {
-                    const mmvf_half8 gh = gate8_rows[r][col8];
+                    const mmvf_vec8<half> gh = gate8_rows[r][col8];
                     sumh_gate0[r] += gh.v[0] * yh0;
                     sumh_gate1[r] += gh.v[1] * yh1;
                     sumh_gate0[r] += gh.v[2] * yh2;
@@ -874,7 +886,7 @@ void launch_mul_mat_vec_f_cuda(
 #endif // !defined(GGML_USE_HIP)
 
 #if defined(GGML_USE_HIP)
-    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, half> &&
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) &&
                   std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
         const int cc = ggml_cuda_info().devices[device].cc;
         if (GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32 && !ids &&
@@ -886,7 +898,7 @@ void launch_mul_mat_vec_f_cuda(
             const bool has_gate_rdna4   = fusion.gate != nullptr;
             const bool has_fusion_rdna4 = has_gate_rdna4 || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
             constexpr int nwarps_block = 4;
-            const auto launch_rdna4_f16 = [&](auto kfn, const int rpw) {
+            const auto launch_rdna4_16b = [&](auto kfn, const int rpw) {
                 const int rows_per_block = nwarps_block * rpw;
                 const ggml_cuda_kernel_launch_params launch_params = {
                     dim3((nrows + rows_per_block - 1) / rows_per_block, 1, 1),
@@ -894,16 +906,16 @@ void launch_mul_mat_vec_f_cuda(
                 ggml_cuda_kernel_launch(kfn, launch_params, x, y, fusion, dst, (int) ncols, (int) nrows, stride_row);
             };
             if (has_gate_rdna4) {
-                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, true, true, 1, nwarps_block>, 1);
+                launch_rdna4_16b(mul_mat_vec_f_f16_rdna4_warp_rows<T, type_acc, true, true, 1, nwarps_block>, 1);
                 return;
             } else if (has_fusion_rdna4) {
-                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, true, false, 1, nwarps_block>, 1);
+                launch_rdna4_16b(mul_mat_vec_f_f16_rdna4_warp_rows<T, type_acc, true, false, 1, nwarps_block>, 1);
                 return;
             } else if (nrows >= 1024 && nrows % 2 == 0) {
-                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, false, false, 2, nwarps_block>, 2);
+                launch_rdna4_16b(mul_mat_vec_f_f16_rdna4_warp_rows<T, type_acc, false, false, 2, nwarps_block>, 2);
                 return;
             } else {
-                launch_rdna4_f16(mul_mat_vec_f_f16_rdna4_warp_rows<type_acc, false, false, 1, nwarps_block>, 1);
+                launch_rdna4_16b(mul_mat_vec_f_f16_rdna4_warp_rows<T, type_acc, false, false, 1, nwarps_block>, 1);
                 return;
             }
         }

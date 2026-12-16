@@ -189,6 +189,45 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
     GGML_UNUSED(ne13);
 }
 
+// Fast vectorized single-row path (ne01 == 1 && ne03 == 1, e.g. single-token KV-cache write):
+// 4 elements/thread (float4 -> half4 or float4 -> float4) with 1 fastdiv instead of 5.
+template <typename idx_t, typename dst_t>
+static __global__ void k_set_rows_vec4_f32(
+        const float * __restrict__ src0,
+        const idx_t * __restrict__ src1,
+        dst_t       * __restrict__ dst,
+        const int64_t ne_total_4,
+        const int64_t s02_4,
+        const int64_t s11,
+        const int64_t s1_4,
+        const int64_t s2_4,
+        const uint3   ne00_4_fd,
+        const uint3   ne11_fd) {
+    const int64_t i4 = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i4 >= ne_total_4) {
+        return;
+    }
+
+    const uint2 div_mod = fast_div_modulo((uint32_t) i4, ne00_4_fd);
+    const int64_t i00_4 = div_mod.y;
+    const int64_t i02   = div_mod.x;
+    const int64_t i11   = fastmodulo((uint32_t) i02, ne11_fd);
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i11*s11);
+    ggml_cuda_pdl_lc();
+
+    const float4 v = ((const float4 *) src0)[i02*s02_4 + i00_4];
+    if constexpr (std::is_same_v<dst_t, half>) {
+        half2 h[2];
+        h[0] = __float22half2_rn(make_float2(v.x, v.y));
+        h[1] = __float22half2_rn(make_float2(v.z, v.w));
+        ((uint2 *) dst)[dst_row*s1_4 + i02*s2_4 + i00_4] = *reinterpret_cast<const uint2 *>(h);
+    } else {
+        ((float4 *) dst)[dst_row*s1_4 + i02*s2_4 + i00_4] = v;
+    }
+}
+
 template<typename src_t, typename idx_t, typename dst_t>
 static void set_rows_cuda(
         const src_t * src0_d, const idx_t * src1_d, dst_t * dst_d,
@@ -216,6 +255,20 @@ static void set_rows_cuda(
     const int64_t s3  = nb3/sizeof(dst_t);
 
     if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
+        if constexpr (std::is_same_v<src_t, float> && (std::is_same_v<dst_t, half> || std::is_same_v<dst_t, float>)) {
+            if (ne01 == 1 && ne03 == 1 && ne00 % 4 == 0 && s02 % 4 == 0 && s1 % 4 == 0 && s2 % 4 == 0 &&
+                    ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) dst_d % (4 * sizeof(dst_t))) == 0 &&
+                    (ne_total / 4) <= UINT32_MAX) {
+                const int64_t ne_total_4 = ne_total / 4;
+                const int nb_vec = (int) ((ne_total_4 + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE);
+                const uint3 ne00_4_fd = init_fastdiv_values((uint32_t) (ne00 / 4));
+                const uint3 ne11_fd   = init_fastdiv_values((uint32_t) ne11);
+                const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(nb_vec), dim3(CUDA_SET_ROWS_BLOCK_SIZE), 0, stream);
+                ggml_cuda_kernel_launch(k_set_rows_vec4_f32<idx_t, dst_t>, lp,
+                    src0_d, src1_d, dst_d, ne_total_4, s02 / 4, s11, s1 / 4, s2 / 4, ne00_4_fd, ne11_fd);
+                return;
+            }
+        }
         const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
         const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
         const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
