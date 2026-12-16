@@ -549,8 +549,8 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
     } else if (MmTypeA == GGML_TYPE_Q3_K) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint idx = pos_a + col * (p.stride_a >> 1) + row;
+        const uint k_pair = row;
 
         const uint ib = idx / 128;                   // 2 values per idx
         const uint iqs = idx % 128;                  // 0..127
@@ -574,100 +574,92 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                                         dl * (qs.y - hm.y)));
 
     } else if (MmTypeA == GGML_TYPE_Q4_K) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint idx = pos_a + col * (p.stride_a >> 2) + row;
+        const uint k_pair = row * 2u;
 
-        const uint ib = idx / 64;                  // 4 values per idx
-        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+        const uint ib = idx >> 6;                  // 4 values per idx
+        const uint iqs = (idx & 63u) * 2u;         // 0,2,4..126
 
-        const uint n = iqs / 32;                   // 0,1,2,3
-        const uint b = (iqs % 32) / 16;            // 0,1
-        const uint is = 2 * n + b;                 // 0..7
-        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
+        const uint n = iqs >> 5;                   // 0,1,2,3
+        const uint b = (iqs & 31u) >> 4;           // 0,1
+        const uint is = 2u * n + b;                // 0..7
+        const uint qsi = n * 32u + (iqs & 15u) * 2u;  // 0,2,4..126
 
         const vec2 loadd = vec2(a_q4_k.data[ib].dm);
 
-        const uvec3 scales = uvec3(a_q4_k_p32.data[ib].scales[0],
-                                    a_q4_k_p32.data[ib].scales[1],
-                                    a_q4_k_p32.data[ib].scales[2]);
-        const uint scalesoffs = (is & 3) * 8;
+        const uint sc0 = a_q4_k_p32.data[ib].scales[0];
+        const uint sc1 = a_q4_k_p32.data[ib].scales[1];
+        const uint sc2 = a_q4_k_p32.data[ib].scales[2];
+        const uint scalesoffs = (is & 3u) * 8u;
+        const bool hi = is >= 4u;
+        const uint sc_src = hi ? sc2 : sc0;
+        const uint mb_src = hi ? (sc2 >> 4u) : sc1;
+        const uint hi_shift = hi ? (scalesoffs + 2u) : scalesoffs;
+        const uint sc    = ((sc_src >> scalesoffs) & 0xFu) | ((sc0 >> hi_shift) & 0x30u);
+        const uint mbyte = ((mb_src >> scalesoffs) & 0xFu) | ((sc1 >> hi_shift) & 0x30u);
 
-        const uint scidx0 = (is < 4) ? 0 : 2;
-        const uint scidxshift0 = scalesoffs;
-        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
-        const uint mbidx0 = (is < 4) ? 1 : 2;
-        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
-        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+        const float d = loadd.x * float(sc);
+        const float m = -loadd.y * float(mbyte);
 
-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
-
-        const float d = loadd.x * sc;
-        const float m = -loadd.y * mbyte;
-
-        const vec4 q = vec4(unpack8((a_q4_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F));
+        const vec4 q = vec4(unpack8((a_q4_k_p32.data[ib].qs[qsi >> 2] >> (b * 4u)) & 0x0F0F0F0Fu));
 
         store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
+        store_a(col, k_pair + 1u, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
     } else if (MmTypeA == GGML_TYPE_Q5_K) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint idx = pos_a + col * (p.stride_a >> 2) + row;
+        const uint k_pair = row * 2u;
 
-        const uint ib = idx / 64;                  // 4 values per idx
-        const uint iqs = (idx % 64) * 2;           // 0,2,4..126
+        const uint ib = idx >> 6;                  // 4 values per idx
+        const uint iqs = (idx & 63u) * 2u;         // 0,2,4..126
 
-        const uint n = iqs / 32;                   // 0,1,2,3
-        const uint b = (iqs % 32) / 16;            // 0,1
-        const uint is = 2 * n + b;                 // 0..7
-        const uint qsi = n * 32 + (iqs % 16) * 2;  // 0,2,4..126
-        const uint qhi = (iqs % 16) * 2;           // 0,2,4..30
+        const uint n = iqs >> 5;                   // 0,1,2,3
+        const uint b = (iqs & 31u) >> 4;           // 0,1
+        const uint is = 2u * n + b;                // 0..7
+        const uint qsi = n * 32u + (iqs & 15u) * 2u;  // 0,2,4..126
+        const uint qhi = (iqs & 15u) * 2u;         // 0,2,4..30
 
         const vec2 loadd = vec2(a_q5_k.data[ib].dm);
 
-        const uvec3 scales = uvec3(a_q5_k_p32.data[ib].scales[0],
-                                    a_q5_k_p32.data[ib].scales[1],
-                                    a_q5_k_p32.data[ib].scales[2]);
-        const uint scalesoffs = (is & 3) * 8;
+        const uint sc0 = a_q5_k_p32.data[ib].scales[0];
+        const uint sc1 = a_q5_k_p32.data[ib].scales[1];
+        const uint sc2 = a_q5_k_p32.data[ib].scales[2];
+        const uint scalesoffs = (is & 3u) * 8u;
+        const bool hi = is >= 4u;
+        const uint sc_src = hi ? sc2 : sc0;
+        const uint mb_src = hi ? (sc2 >> 4u) : sc1;
+        const uint hi_shift = hi ? (scalesoffs + 2u) : scalesoffs;
+        const uint sc    = ((sc_src >> scalesoffs) & 0xFu) | ((sc0 >> hi_shift) & 0x30u);
+        const uint mbyte = ((mb_src >> scalesoffs) & 0xFu) | ((sc1 >> hi_shift) & 0x30u);
 
-        const uint scidx0 = (is < 4) ? 0 : 2;
-        const uint scidxshift0 = scalesoffs;
-        const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
-        const uint mbidx0 = (is < 4) ? 1 : 2;
-        const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
-        const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+        const float d = loadd.x * float(sc);
+        const float m = -loadd.y * float(mbyte);
 
-        const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-        const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
-
-        const float d = loadd.x * sc;
-        const float m = -loadd.y * mbyte;
-
-        const uint qs = (a_q5_k_p32.data[ib].qs[qsi / 4] >> (b * 4)) & 0x0F0F0F0F;
-        const uint qh = ((a_q5_k_p32.data[ib].qh[qhi / 4] >> (iqs / 16)) & 0x01010101) << 4;
+        const uint qs = (a_q5_k_p32.data[ib].qs[qsi >> 2] >> (b * 4u)) & 0x0F0F0F0Fu;
+        const uint qh = ((a_q5_k_p32.data[ib].qh[qhi >> 2] >> (iqs >> 4)) & 0x01010101u) << 4;
         const vec4 q = vec4(unpack8(qs | qh));
 
         store_a(col, k_pair, FLOAT_TYPEV2(fma(d, q.x, m), fma(d, q.y, m)));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
+        store_a(col, k_pair + 1u, FLOAT_TYPEV2(fma(d, q.z, m), fma(d, q.w, m)));
     } else if (MmTypeA == GGML_TYPE_Q6_K) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint idx = pos_a + col * (p.stride_a >> 1) + row;
+        const uint k_pair = row;
 
-        const uint ib = idx / 128;                  // 2 values per idx
-        const uint iqs = idx % 128;                 // 0..127
+        const uint ib = idx >> 7;                  // 2 values per idx
+        const uint iqs = idx & 127u;               // 0..127
 
-        const uint n = iqs / 64;                    // 0,1
-        const uint b = ((iqs % 64) / 32) * 4;       // 0,4
-        const uint is_b = (iqs % 16) / 8;           // 0,1
-        const uint qhshift = ((iqs % 64) / 16) * 2; // 0,2,4,6
-        const uint is = 8 * n + qhshift + is_b;     // 0..15
-        const uint qsi = n * 32 + (iqs % 32);       // 0..63
-        const uint qhi = n * 16 + (iqs % 16);       // 0..31
+        const uint n = iqs >> 6;                   // 0,1
+        const uint b = ((iqs & 63u) >> 5) * 4u;    // 0,4
+        const uint is_b = (iqs & 15u) >> 3;        // 0,1
+        const uint qhshift = ((iqs & 63u) >> 4) * 2u; // 0,2,4,6
+        const uint is = 8u * n + qhshift + is_b;   // 0..15
+        const uint qsi = n * 32u + (iqs & 31u);    // 0..63
+        const uint qhi = n * 16u + (iqs & 15u);    // 0..31
 
         const float dscale = float(a_q6_k.data[ib].d) * float(a_q6_k.data[ib].scales[is]);
 
-        const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi]) >> b) & 0x0F0F;
-        const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi]) >> qhshift) & 0x0303;
-        const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32) * dscale;
+        const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi]) >> b) & 0x0F0Fu;
+        const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi]) >> qhshift) & 0x0303u;
+        const vec2 q = (vec2(unpack8(ql | (qh << 4)).xy) - 32.0f) * dscale;
 
         store_a(col, k_pair, FLOAT_TYPEV2(q.x, q.y));
     } else if (MmTypeA == GGML_TYPE_TQ1_0) {
