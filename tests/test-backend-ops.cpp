@@ -17729,6 +17729,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
 
+    // single-column F16/BF16 mat-vec decode paths (warp-rows rpw=2/1, odd/non-tile rows, residual bias, gate fusion)
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1026, 1, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1025, 1, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_add(type, 131, 1, 256, MUL_MAT_ADD_MM_RES));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 131, 256, false, 1, 1, false, true, true, false, {1, 1}));
+    }
+
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
