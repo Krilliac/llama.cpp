@@ -17729,6 +17729,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
 
+    // single-column quantized mat-vec decode paths (large warp-rows, cooperative multi-warp, odd/non-tile rows, fusions)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4098, 1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 4097, 1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1025, 1, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1026, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  514, 1, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_K, 514, 1, 2560, MUL_MAT_ADD_MM_RES));
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_K, 514, 1, 2560, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4, 2, false, 1026, 1, 2048, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4, 2, false, 1025, 1, 1024, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 131, 1024, false, 1, 1, false, true, true, false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 1, 131, 2048, true,  4, 2, true,  true, true, false, {1, 1}, true));
+    test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q6_K, 1, true));
+
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
