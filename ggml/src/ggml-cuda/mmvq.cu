@@ -1084,7 +1084,7 @@ template <ggml_type type, int rows_per_warp, int nwarps_block = 4>
 __launch_bounds__(ggml_cuda_get_physical_warp_size() * nwarps_block, 1)
 static __global__ void mul_mat_vec_q_rdna4_warp_rows(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr,
-        void * dst_ptr, const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_x,
+        void * dst_ptr, const uint32_t ncols_x, const uint32_t nrows_x,
         const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint3 sample_ratio, const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
@@ -1116,7 +1116,7 @@ static __global__ void mul_mat_vec_q_rdna4_warp_rows(
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-    void          * GGML_CUDA_RESTRICT dst = dst_ptr;
+    float         * GGML_CUDA_RESTRICT dst = (float *) dst_ptr;
 
     const int blocks_per_row_x = ncols_x / qk;
     const uint32_t channel_dst = blockIdx.y;
@@ -1132,11 +1132,7 @@ static __global__ void mul_mat_vec_q_rdna4_warp_rows(
                 for (int r = 0; r < rows_per_warp; ++r) {
                     if (row0 + r < nrows_dst) {
                         const int64_t i_dst = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_dst*stride_channel_dst + row0 + r;
-                        switch (type_dst) {
-                            case GGML_TYPE_F32:  ((float       *) dst)[i_dst] = 0.0f; break;
-                            case GGML_TYPE_BF16: ((nv_bfloat16 *) dst)[i_dst] = ggml_cuda_cast<nv_bfloat16>(0.0f); break;
-                            default: __trap();
-                        }
+                        dst[i_dst] = 0.0f;
                     }
                 }
             }
@@ -1179,16 +1175,12 @@ static __global__ void mul_mat_vec_q_rdna4_warp_rows(
 #pragma unroll
     for (int r = 0; r < rows_per_warp; ++r) {
         if (row0 + r < nrows_dst) {
-            switch (type_dst) {
-                case GGML_TYPE_F32:  ((float       *) dst)[offset_dst + r] = tmp[r]; break;
-                case GGML_TYPE_BF16: ((nv_bfloat16 *) dst)[offset_dst + r] = ggml_cuda_cast<nv_bfloat16>(tmp[r]); break;
-                default: __trap();
-            }
+            dst[offset_dst + r] = tmp[r];
         }
     }
     }
 #else
-    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, dst_ptr, type_dst, ncols_x, nrows_x, nrows_dst, nchannels_y, stride_row_x,
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, dst_ptr, ncols_x, nrows_x, nrows_dst, nchannels_y, stride_row_x,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst);
     NO_DEVICE_CODE;
@@ -1202,7 +1194,7 @@ template <ggml_type type, bool has_fusion, bool has_gate, int nwarps, int rows_p
 __launch_bounds__(nwarps * ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_rdna4_coop(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
-        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t nrows_dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t nrows_dst,
         const uint3 nchannels_y, const uint32_t stride_row_x,
         const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
@@ -1229,7 +1221,7 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-    void          * GGML_CUDA_RESTRICT dst = dst_ptr;
+    float         * GGML_CUDA_RESTRICT dst = (float *) dst_ptr;
 
     const int lane = threadIdx.x;
 #ifdef __HIP_DEVICE_COMPILE__
@@ -1244,7 +1236,7 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
     if (shared_expert) {
         vx  = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = (float *) fusion.shared_dst;
     }
 
     uint32_t channel_x;
@@ -1258,11 +1250,7 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
                 for (int r = 0; r < rows_per_block; ++r) {
                     if (row0 + r < nrows_dst) {
                         const int64_t i_dst = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_dst*stride_channel_dst + row0 + r;
-                        switch (type_dst) {
-                            case GGML_TYPE_F32:  ((float       *) dst)[i_dst] = 0.0f; break;
-                            case GGML_TYPE_BF16: ((nv_bfloat16 *) dst)[i_dst] = ggml_cuda_cast<nv_bfloat16>(0.0f); break;
-                            default: __trap();
-                        }
+                        dst[i_dst] = 0.0f;
                     }
                 }
             }
@@ -1394,20 +1382,16 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
         }
     }
 
-    const uint32_t channel_bias = ids ? channel_x : channel_dst;
-    const int64_t offset_dst  = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_dst*stride_channel_dst + row0;
-    const int64_t offset_bias = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_bias*stride_channel_dst + row0;
+    const int64_t offset_dst = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_dst*stride_channel_dst + row0;
 #pragma unroll
     for (int r = 0; r < rows_per_block; ++r) {
         if (row0 + r < nrows_dst) {
             float result = tmp[r];
             if constexpr (has_fusion) {
+                const uint32_t channel_bias = ids ? channel_x : channel_dst;
+                const int64_t offset_bias = (int64_t) sample_dst*stride_sample_dst + (int64_t) channel_bias*stride_channel_dst + row0;
                 if (use_bias) {
-                    if (fusion.x_bias_type == GGML_TYPE_BF16) {
-                        result += ggml_cuda_cast<float>(((const nv_bfloat16 *) fusion.x_bias)[offset_bias + r]);
-                    } else {
-                        result += x_bias[offset_bias + r];
-                    }
+                    result += x_bias[offset_bias + r];
                 }
                 if constexpr (has_gate) {
                     float gate_value = tmp_gate[r];
@@ -1423,11 +1407,7 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
                     }
                 }
             }
-            switch (type_dst) {
-                case GGML_TYPE_F32:  ((float       *) dst)[offset_dst + r] = result; break;
-                case GGML_TYPE_BF16: ((nv_bfloat16 *) dst)[offset_dst + r] = ggml_cuda_cast<nv_bfloat16>(result); break;
-                default: __trap();
-            }
+            dst[offset_dst + r] = result;
         }
     }
 
@@ -1438,7 +1418,7 @@ static __global__ void mul_mat_vec_q_rdna4_coop(
     }
     }
 #else
-    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, type_dst, ncols_x, nrows_x, nrows_dst, nchannels_y, stride_row_x,
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nrows_x, nrows_dst, nchannels_y, stride_row_x,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst);
     NO_DEVICE_CODE;
@@ -1811,7 +1791,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
             constexpr int rdna4_base_nwarps = calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA4);
             if constexpr (rdna4_base_nwarps == 8 &&
                           qi >= vdr && qi % vdr == 0 && qi <= vdr * 32 && (vdr * 32) % qi == 0) {
-                if (GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32 && !fusion.x_scale && !fusion.gate_scale) {
+                // the RDNA 4 kernels read and write F32 only
+                if (GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32 && !fusion.x_scale && !fusion.gate_scale &&
+                        type_dst == GGML_TYPE_F32 && fusion.x_bias_type == GGML_TYPE_F32) {
                     const bool has_gate   = fusion.gate != nullptr;
                     const bool has_fusion = has_gate || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                                             fusion.shared_up != nullptr;
@@ -1831,7 +1813,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                             const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_dst);
                             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
                             ggml_cuda_kernel_launch(mul_mat_vec_q_rdna4_warp_rows<type, c_rpw, nwarps_block>, launch_params,
-                                vx, vy, ids, dst, type_dst, ncols_x, nrows_x, nrows_dst, nchannels_y_fd, stride_row_x,
+                                vx, vy, ids, dst, ncols_x, nrows_x, nrows_dst, nchannels_y_fd, stride_row_x,
                                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
                             return;
@@ -1842,7 +1824,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                         const uint32_t grid_y = nchannels_dst + (has_fusion && fusion.shared_up != nullptr);
                         const int needed_warps = (blocks_per_row_x + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
                         const int nwarps_eff = needed_warps <= 1 ? 1 : (needed_warps <= 2 ? 2 : (needed_warps <= 4 ? 4 : 8));
-                        // Use rows_per_block=2 on unfused shapes and non-gated 8-warp fused shapes; gated rpb=2 hurts occupancy.
+                        // rows_per_block=2 is used on unfused shapes and on non-gated 8-warp fused shapes.
                         const bool use_rpb2 = allow_rpb2 && (!has_fusion || (!has_gate && nwarps_eff == 8)) &&
                                               (nrows_x % 2 == 0) && ((int64_t) nrows_x * nwarps_eff >= 4096);
                         if ((nwarps_eff < 8 || use_rpb2) && (!fusion.shared_up || has_gate)) {
@@ -1855,7 +1837,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                                 const dim3 block_nums((nrows_x + c_rpb - 1) / c_rpb, grid_y, nsamples_dst);
                                 const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
                                 ggml_cuda_kernel_launch(mul_mat_vec_q_rdna4_coop<type, c_fus, c_gat, c_nw, c_rpb>, launch_params,
-                                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, nrows_dst, nchannels_y_fd, stride_row_x,
+                                    vx, vy, ids, fusion, dst, ncols_x, nrows_x, nrows_dst, nchannels_y_fd, stride_row_x,
                                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
                             };
@@ -1866,15 +1848,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
                                     case 2:  launch_coop(std::integral_constant<int, 2>{}, fuse_tag, gate_tag, std::integral_constant<int, 1>{}); break;
                                     case 4:  launch_coop(std::integral_constant<int, 4>{}, fuse_tag, gate_tag, std::integral_constant<int, 1>{}); break;
                                     default: GGML_ABORT("fatal error");
-                                }
-                            };
-
-                            const auto dispatch_nw_rpb2 = [&](auto fuse_tag, auto gate_tag) {
-                                switch (nwarps_eff) {
-                                    case 1:  launch_coop(std::integral_constant<int, 1>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
-                                    case 2:  launch_coop(std::integral_constant<int, 2>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
-                                    case 4:  launch_coop(std::integral_constant<int, 4>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
-                                    default: launch_coop(std::integral_constant<int, 8>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
                                 }
                             };
 
@@ -1891,6 +1864,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
                                     dispatch_nw_lt8(std::true_type{}, std::false_type{});
                                 }
                             } else if constexpr (allow_rpb2) {
+                                const auto dispatch_nw_rpb2 = [&](auto fuse_tag, auto gate_tag) {
+                                    switch (nwarps_eff) {
+                                        case 1:  launch_coop(std::integral_constant<int, 1>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
+                                        case 2:  launch_coop(std::integral_constant<int, 2>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
+                                        case 4:  launch_coop(std::integral_constant<int, 4>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
+                                        default: launch_coop(std::integral_constant<int, 8>{}, fuse_tag, gate_tag, std::integral_constant<int, 2>{}); break;
+                                    }
+                                };
+
                                 if (use_rpb2) {
                                     dispatch_nw_rpb2(std::false_type{}, std::false_type{});
                                 } else {
