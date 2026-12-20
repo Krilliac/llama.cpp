@@ -571,7 +571,7 @@ static __device__ __forceinline__ float2 mmvf_unpack2(const typename mmvf_vec8<T
 template <typename T, typename type_acc, bool has_fusion, bool has_gate, int rows_per_warp, int nwarps_block = 4>
 static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
         const T * __restrict__ x_ptr, const float * __restrict__ y_ptr,
-        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
+        const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const int ncols, const int nrows, const int64_t stride_row) {
 #if defined(RDNA4)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -596,8 +596,8 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
     ggml_glu_op glu_op = ggml_glu_op::GGML_GLU_OP_SWIGLU;
     float glu_limit    = 0.0f;
     const T     * __restrict__ gate_x    = nullptr;
-    const float * __restrict__ x_bias    = nullptr;
-    const float * __restrict__ gate_bias = nullptr;
+    const float * x_bias    = nullptr;
+    const float * gate_bias = nullptr;
 
     if constexpr (has_fusion) {
         use_bias      = fusion.x_bias != nullptr;
@@ -796,7 +796,7 @@ static __global__ void mul_mat_vec_f_f16_rdna4_warp_rows(
     }
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_bias, use_gate_bias, glu_op, glu_limit, gate_x, x_bias, gate_bias, sumf_gate);
+        GGML_UNUSED_VARS(fusion, use_bias, use_gate_bias, glu_op, glu_limit, gate_x, x_bias, gate_bias, sumf_gate);
     } else if constexpr (!has_gate) {
         GGML_UNUSED_VARS(use_gate_bias, glu_op, glu_limit, gate_x, gate_bias, sumf_gate);
     }

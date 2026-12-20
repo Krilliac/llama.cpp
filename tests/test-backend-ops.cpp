@@ -16071,6 +16071,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // single-column F16/BF16 mat-vec decode paths (warp-rows rpw=2/1, odd/non-tile rows, residual bias, gate fusion, long K)
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1026, 1, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1025, 1, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1024, 1, 14336, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_add(type, 131, 1, 256, MUL_MAT_ADD_MM_RES));
+        test_cases.emplace_back(new test_mul_mat_add(type, 131, 1, 4096, MUL_MAT_ADD_MM_RES));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 131, 256, false, 1, 1, false, true, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 131, 4096, false, 1, 1, false, true, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_GEGLU, 1, 131, 4096, false, 1, 1, false, true, true, false, {1, 1}));
+    }
+
     // sycl backend will limit task global_range < MAX_INT
     // test case for f16-type-convert-to-fp32 kernel with large k under fp32 compute dtype (occurs in stable-diffusion)
     // however this case needs to alloc more memory which may fail in some devices (Intel Arc770, etc.)
@@ -17728,14 +17740,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_RES_MM, GGML_TYPE_F32,  GGML_TYPE_BF16));
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
-
-    // single-column F16/BF16 mat-vec decode paths (warp-rows rpw=2/1, odd/non-tile rows, residual bias, gate fusion)
-    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
-        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1026, 1, 256, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1025, 1, 256, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat_add(type, 131, 1, 256, MUL_MAT_ADD_MM_RES));
-        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 131, 256, false, 1, 1, false, true, true, false, {1, 1}));
-    }
 
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
